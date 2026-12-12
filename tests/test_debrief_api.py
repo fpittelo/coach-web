@@ -24,7 +24,7 @@ import asyncio
 import json
 import sqlite3
 from collections.abc import AsyncIterator, Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -36,6 +36,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 import coach_web.app
 from coach_web.agent import DEFAULT_SYSTEM_PROMPT, AgentEvent, apply_temporal_anchor
+from coach_web.analysis import iso_week_key
 from coach_web.app import _athlete_id_for_session, create_app
 from coach_web.auth.middleware import SESSION_COOKIE
 from coach_web.auth.tokens import create_session_token
@@ -147,6 +148,51 @@ def _seed_approved_draft(db_path: Path, draft: WeeklyPlanDraft) -> None:
             await engine.dispose()
 
     asyncio.run(_seed())
+
+
+_DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+"""ISO weekday labels for hand-dated slots (matches ``microcycle.DAY_NAMES``)."""
+
+
+def _fresh_session_draft(
+    *, days_ago: int, session_title: str, planned_tss: float
+) -> WeeklyPlanDraft:
+    """A one-session approved draft dated ``days_ago`` before the real clock.
+
+    The nudge freshness window is measured against the endpoint's real
+    ``date.today()`` clock (#476 AC2), so the nudge-policy tests anchor
+    their slots to the run date instead of the fixed 2026-10-05 fixture week.
+    """
+    day_date = date.today() - timedelta(days=days_ago)
+    return _week_draft(
+        week_id=iso_week_key(day_date),
+        days=[
+            _day(
+                day_of_week=_DAY_NAMES[day_date.weekday()],
+                date=day_date.isoformat(),
+                session_title=session_title,
+                planned_tss=planned_tss,
+            )
+        ],
+        total_tss=planned_tss,
+        hard_days=1,
+        easy_days=0,
+    )
+
+
+def _seed_fresh_session(
+    db_path: Path,
+    *,
+    days_ago: int,
+    session_title: str = "Threshold 3x12",
+    planned_tss: float = 95,
+) -> str:
+    """Seed one fresh one-session approved draft; returns its session key."""
+    draft = _fresh_session_draft(
+        days_ago=days_ago, session_title=session_title, planned_tss=planned_tss
+    )
+    _seed_approved_draft(db_path, draft)
+    return draft.days[0].date
 
 
 def _debrief_count(db_path: Path) -> int:
@@ -661,64 +707,115 @@ class TestDebriefIcuMirror:
 
 
 class TestGetPendingDebriefs:
-    """GET /api/debrief/pending — the banner derivation (#189 AC3)."""
+    """GET /api/debrief/pending — the bounded nudge derivation (#189 AC3, #476)."""
 
-    def test_empty_store_answers_an_empty_list(self) -> None:
+    def test_empty_store_answers_an_empty_payload(self) -> None:
         client = TestClient(create_app())
 
         response = client.get("/api/debrief/pending")
 
         assert response.status_code == 200
-        assert response.json() == {"pending": []}
+        assert response.json() == {"primary_nudge": None, "remaining_count": 0}
 
-    def test_completed_undebriefed_sessions_are_listed(self, migrated_db: Path) -> None:
-        """Approved-draft sessions strictly before today are pending, oldest first."""
-        _seed_approved_draft(migrated_db, _week_draft())
-        client = TestClient(create_app())
+    def test_the_newest_fresh_session_is_the_single_nudge(self, migrated_db: Path) -> None:
+        """AC1/AC3/AC4: two fresh candidates → one nudge (newest) + a count."""
+        _seed_fresh_session(migrated_db, days_ago=2, session_title="Easy spin", planned_tss=40)
+        newest = _seed_fresh_session(migrated_db, days_ago=1)
 
-        response = client.get("/api/debrief/pending")
+        response = TestClient(create_app()).get("/api/debrief/pending")
 
         assert response.status_code == 200
-        # "Today" is the real clock: both seeded dates (2026-10-05/06) are
-        # strictly in the past relative to any run date after 2026-10-06.
-        pending = response.json()["pending"]
-        assert [item["plan_session_key"] for item in pending] == [
-            "2026-10-05",
-            "2026-10-06",
-        ]
-        assert pending[0]["session_title"] == "Easy spin"
+        body = response.json()
+        assert body["primary_nudge"]["plan_session_key"] == newest
+        assert body["primary_nudge"]["session_title"] == "Threshold 3x12"
+        assert body["remaining_count"] == 1
+        # Bounded structure: the unbounded banner array is gone (AC4).
+        assert "pending" not in body
+
+    def test_sessions_older_than_the_freshness_window_are_not_nudged(
+        self, migrated_db: Path
+    ) -> None:
+        """AC2: a 4-day-old unrated session is outside the 72h window."""
+        _seed_fresh_session(migrated_db, days_ago=4)
+
+        response = TestClient(create_app()).get("/api/debrief/pending")
+
+        assert response.status_code == 200
+        assert response.json() == {"primary_nudge": None, "remaining_count": 0}
+
+    def test_the_freshness_window_is_env_configurable(
+        self, migrated_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AC2: DEBRIEF_NUDGE_FRESHNESS_HOURS narrows the inline nudge window."""
+        key = _seed_fresh_session(migrated_db, days_ago=2)
+
+        monkeypatch.setenv("DEBRIEF_NUDGE_FRESHNESS_HOURS", "24")
+        get_settings.cache_clear()
+        narrowed = TestClient(create_app()).get("/api/debrief/pending")
+
+        assert narrowed.json() == {"primary_nudge": None, "remaining_count": 0}
+
+        monkeypatch.setenv("DEBRIEF_NUDGE_FRESHNESS_HOURS", "72")
+        get_settings.cache_clear()
+        widened = TestClient(create_app()).get("/api/debrief/pending")
+
+        assert widened.json()["primary_nudge"]["plan_session_key"] == key
+        assert widened.json()["remaining_count"] == 0
 
     def test_pending_payload_is_metadata_only(self, migrated_db: Path, encryption_key) -> None:
-        """The banner payload carries key + title only — never notes or RPE."""
-        _seed_approved_draft(migrated_db, _week_draft())
+        """The nudge payload carries plan metadata only — never notes or RPE."""
+        _seed_fresh_session(migrated_db, days_ago=2, session_title="Easy spin", planned_tss=40)
+        _seed_fresh_session(migrated_db, days_ago=1)
         client = TestClient(create_app())
-        # Debrief the Monday session with private notes: the Tuesday session
-        # stays pending, and the notes must not leak into the pending payload.
+        # Debrief the older session with private notes: the newer one stays
+        # pending, and the notes must not leak into the nudge payload.
+        older = (date.today() - timedelta(days=2)).isoformat()
         client.post(
             "/api/debrief",
-            json={"plan_session_key": "2026-10-05", "rpe": 7, "notes": "Private note."},
+            json={"plan_session_key": older, "rpe": 7, "notes": "Private note."},
         )
 
         response = client.get("/api/debrief/pending")
 
         assert response.status_code == 200
-        pending = response.json()["pending"]
-        assert [item["plan_session_key"] for item in pending] == ["2026-10-06"]
-        for item in pending:
-            assert set(item) == {"plan_session_key", "session_title"}
+        nudge = response.json()["primary_nudge"]
+        assert set(nudge) == {"plan_session_key", "session_title", "planned_tss"}
         assert "Private note." not in response.text
 
     def test_debriefed_sessions_leave_the_pending_list(
         self, migrated_db: Path, encryption_key
     ) -> None:
-        """Saving a debrief clears that session's pending state (same athlete)."""
-        _seed_approved_draft(migrated_db, _week_draft())
+        """Saving a debrief clears that session's nudge state (same athlete)."""
+        older = _seed_fresh_session(
+            migrated_db, days_ago=2, session_title="Easy spin", planned_tss=40
+        )
+        newer = _seed_fresh_session(migrated_db, days_ago=1)
         client = TestClient(create_app())
-        client.post("/api/debrief", json={"plan_session_key": "2026-10-05", "rpe": 6})
+        client.post("/api/debrief", json={"plan_session_key": newer, "rpe": 6})
 
         response = client.get("/api/debrief/pending")
 
-        assert [item["plan_session_key"] for item in response.json()["pending"]] == ["2026-10-06"]
+        body = response.json()
+        assert body["primary_nudge"]["plan_session_key"] == older
+        assert body["remaining_count"] == 0
+
+    def test_nudge_selection_invokes_no_llm(
+        self, migrated_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AC5: selection is a pure data read — the agent/hub is never touched."""
+
+        def _explode(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("nudge selection must not invoke the LLM or the hub")
+
+        _seed_fresh_session(migrated_db, days_ago=1)
+        client = TestClient(create_app())
+        monkeypatch.setattr(coach_web.app, "MCPClientHub", _explode)
+        monkeypatch.setattr(coach_web.app, "create_agent", _explode)
+
+        response = client.get("/api/debrief/pending")
+
+        assert response.status_code == 200
+        assert response.json()["primary_nudge"] is not None
 
 
 class TestDebriefAuth:
@@ -770,7 +867,7 @@ class TestDebriefAuth:
         assert pending.status_code == 200
         # Athlete B has no debrief rows: a future-dated session can never be
         # pending for anyone, and A's row must not leak into B's view either.
-        assert pending.json() == {"pending": []}
+        assert pending.json() == {"primary_nudge": None, "remaining_count": 0}
         assert "A private." not in pending.text
 
     def test_athlete_b_save_creates_an_isolated_row(
@@ -960,10 +1057,10 @@ class TestDebriefPersistenceFailure:
         assert response.json() == {"detail": "Service temporarily unavailable"}
         assert "Private." not in response.text
 
-    def test_pending_degrades_to_an_empty_list_on_database_failure(
+    def test_pending_degrades_to_an_empty_payload_on_database_failure(
         self, migrated_db: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The passive banner derivation degrades to silence (MADR-0010)."""
+        """The passive nudge derivation degrades to silence (MADR-0010)."""
         app = create_app()
 
         def _broken_session_factory(*args: Any, **kwargs: Any) -> Any:
@@ -975,4 +1072,4 @@ class TestDebriefPersistenceFailure:
         response = client.get("/api/debrief/pending")
 
         assert response.status_code == 200
-        assert response.json() == {"pending": []}
+        assert response.json() == {"primary_nudge": None, "remaining_count": 0}

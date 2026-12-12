@@ -51,6 +51,7 @@ from coach_web.debrief import (
     parse_plan_day_rows,
     pending_debrief_digest,
     save_debrief,
+    select_debrief_nudge_payload,
 )
 from coach_web.errors import EncryptionReason, EncryptionUnavailableError
 from coach_web.microcycle import (
@@ -736,3 +737,152 @@ class TestListDebriefRpes:
             )
 
         assert rpes == {"2026-10-05": 3}
+
+
+class TestSelectDebriefNudgePayload:
+    """Inline nudge selection policy — budget, freshness TTL, ordering (#476).
+
+    The policy is a PURE function of (pending candidates, today, the configured
+    freshness window): no LLM invocation, no I/O, no clock read (AC5). The
+    budget is at most one nudge (AC1), sessions older than the window are
+    excluded (AC2), and the primary is chosen newest-first with same-day
+    higher-load sessions winning (AC3). The returned payload is bounded —
+    ``primary_nudge`` + ``remaining_count``, never an unbounded banner array
+    (AC4).
+    """
+
+    TODAY = date(2026, 12, 12)
+
+    def _nudge(self, key: str, title: str, tss: float | None = None) -> PendingDebrief:
+        """Return one pending candidate with an optional planned load."""
+        return PendingDebrief(plan_session_key=key, session_title=title, planned_tss=tss)
+
+    def test_empty_pending_yields_an_empty_payload(self) -> None:
+        """No candidates → no primary nudge and a zero remainder."""
+        payload = select_debrief_nudge_payload([], today=self.TODAY, freshness_hours=72)
+
+        assert payload.primary_nudge is None
+        assert payload.remaining_count == 0
+
+    def test_budget_is_at_most_one_nudge(self) -> None:
+        """AC1: four fresh candidates still yield exactly one inline nudge."""
+        pending = [
+            self._nudge(f"2026-12-{day:02d}", "Endurance ride", 40) for day in (9, 10, 11, 12)
+        ]
+
+        payload = select_debrief_nudge_payload(pending, today=self.TODAY, freshness_hours=72)
+
+        assert payload.primary_nudge is not None
+        assert payload.primary_nudge.plan_session_key == "2026-12-12"
+        # The remainder is a count, never a second nudge object (AC4).
+        assert payload.remaining_count == 3
+
+    def test_sessions_older_than_the_freshness_window_are_excluded(self) -> None:
+        """AC2: a session older than 72h never claims the inline nudge."""
+        pending = [
+            self._nudge("2026-12-08", "Stale endurance", 40),  # 96h old
+            self._nudge("2026-12-11", "Fresh threshold", 95),
+        ]
+
+        payload = select_debrief_nudge_payload(pending, today=self.TODAY, freshness_hours=72)
+
+        assert payload.primary_nudge is not None
+        assert payload.primary_nudge.plan_session_key == "2026-12-11"
+        assert payload.remaining_count == 0
+
+    def test_a_session_exactly_at_the_window_boundary_stays_fresh(self) -> None:
+        """AC2 boundary: exactly 72h old is NOT 'older than' the window."""
+        pending = [self._nudge("2026-12-09", "Boundary ride", 60)]
+
+        payload = select_debrief_nudge_payload(pending, today=self.TODAY, freshness_hours=72)
+
+        assert payload.primary_nudge is not None
+        assert payload.primary_nudge.plan_session_key == "2026-12-09"
+
+    def test_only_stale_sessions_yield_an_empty_payload(self) -> None:
+        """AC2: when everything is stale, silence is the answer (no nudge)."""
+        pending = [self._nudge("2026-12-07", "Old ride", 40)]
+
+        payload = select_debrief_nudge_payload(pending, today=self.TODAY, freshness_hours=72)
+
+        assert payload.primary_nudge is None
+        assert payload.remaining_count == 0
+
+    def test_the_freshness_window_is_configurable(self) -> None:
+        """AC2: the window is injected — 48h old passes a 72h TTL, fails 24h."""
+        pending = [self._nudge("2026-12-10", "Two-day-old ride", 55)]
+
+        narrowed = select_debrief_nudge_payload(pending, today=self.TODAY, freshness_hours=24)
+        widened = select_debrief_nudge_payload(pending, today=self.TODAY, freshness_hours=48)
+
+        assert narrowed.primary_nudge is None
+        assert widened.primary_nudge is not None
+
+    def test_the_primary_is_the_newest_fresh_session(self) -> None:
+        """AC3: newest-first — input order never decides the primary."""
+        pending = [
+            self._nudge("2026-12-09", "Oldest fresh", 120),
+            self._nudge("2026-12-11", "Newest fresh", 30),
+            self._nudge("2026-12-10", "Middle fresh", 80),
+        ]
+
+        payload = select_debrief_nudge_payload(pending, today=self.TODAY, freshness_hours=72)
+
+        assert payload.primary_nudge is not None
+        assert payload.primary_nudge.plan_session_key == "2026-12-11"
+        assert payload.primary_nudge.session_title == "Newest fresh"
+
+    def test_same_day_tie_break_prefers_the_higher_load_session(self) -> None:
+        """AC3: on the same day, key/intense sessions outrank routine ones."""
+        pending = [
+            self._nudge("2026-12-11", "Routine endurance", 40),
+            self._nudge("2026-12-11", "Threshold 3x12", 110),
+        ]
+
+        payload = select_debrief_nudge_payload(pending, today=self.TODAY, freshness_hours=72)
+
+        assert payload.primary_nudge is not None
+        assert payload.primary_nudge.session_title == "Threshold 3x12"
+        assert payload.remaining_count == 1
+
+    def test_same_day_without_a_known_load_yields_to_a_quantified_session(self) -> None:
+        """AC3: an unquantified session ranks last on its own day."""
+        pending = [
+            self._nudge("2026-12-11", "Unscheduled skills", None),
+            self._nudge("2026-12-11", "VO2 intervals", 90),
+        ]
+
+        payload = select_debrief_nudge_payload(pending, today=self.TODAY, freshness_hours=72)
+
+        assert payload.primary_nudge is not None
+        assert payload.primary_nudge.session_title == "VO2 intervals"
+
+    def test_selection_does_not_mutate_the_candidate_list(self) -> None:
+        """AC5: the policy is pure — the caller's list keeps its order."""
+        pending = [
+            self._nudge("2026-12-09", "Oldest fresh", 120),
+            self._nudge("2026-12-11", "Newest fresh", 30),
+        ]
+        original = list(pending)
+
+        select_debrief_nudge_payload(pending, today=self.TODAY, freshness_hours=72)
+
+        assert pending == original
+
+
+class TestPlannedLoadParsing:
+    """The day-row load cell feeds the same-day priority rubric (#476 AC3)."""
+
+    def test_planned_tss_is_parsed_from_the_day_row(self) -> None:
+        line = "| sat | 2026-12-12 | Threshold 3x12 | Z4 | 95 | 80m |"
+
+        sessions = parse_plan_day_rows(line)
+
+        assert sessions[0].planned_tss == 95.0
+
+    def test_a_non_numeric_load_cell_degrades_to_none(self) -> None:
+        line = "| sat | 2026-12-12 | Skills session | — | n/a | 30m |"
+
+        sessions = parse_plan_day_rows(line)
+
+        assert sessions[0].planned_tss is None

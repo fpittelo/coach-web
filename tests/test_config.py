@@ -37,6 +37,18 @@ class TestSettings:
         """AC1 (#472): the tool-iteration cap defaults to 20, not 8."""
         assert Settings().AGENT_MAX_TOOL_ITERATIONS == 20
 
+    def test_debrief_nudge_freshness_defaults_to_72_hours(self) -> None:
+        """AC2 (#476): the inline nudge freshness window defaults to 72h."""
+        assert Settings().DEBRIEF_NUDGE_FRESHNESS_HOURS == 72
+
+    def test_debrief_nudge_freshness_is_env_configurable(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AC2 (#476): the freshness window is lane-configurable."""
+        monkeypatch.setenv("DEBRIEF_NUDGE_FRESHNESS_HOURS", "24")
+
+        assert Settings().DEBRIEF_NUDGE_FRESHNESS_HOURS == 24
+
     def test_env_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Environment variables override defaults."""
         monkeypatch.setenv("COACH_MCP_URL", "http://override.local/mcp")
