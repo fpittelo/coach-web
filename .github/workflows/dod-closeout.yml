@@ -38,7 +38,9 @@ name: DoD Closeout Signal
 # actions/checkout step exists, so there is no checkout credential to persist;
 # the only credential surface is the built-in github.token (zero secrets.*).
 # No schedule trigger. Replay support: workflow_dispatch re-runs the
-# verification on the main head sha and updates the same comment in place.
+# verification on the main head sha and updates the same comment in place;
+# a dispatch from a non-main ref is skipped at the job level so a replay can
+# never overwrite a valid signal with another ref's exception line (M1, #491).
 
 on:
   push:
@@ -53,6 +55,12 @@ jobs:
   dod-closeout-report:
     name: DoD closeout signal (report-only)
     runs-on: ubuntu-latest
+    # M1 (#491 review): a workflow_dispatch runs on whatever ref it was
+    # dispatched from; on a feature branch the associated open PR would
+    # resolve a linked issue and PATCH the existing marker comment with a
+    # non-main sha's exception line, corrupting a valid signal. Run on main
+    # only — push events are already main-only, dispatch replays stay valid.
+    if: github.ref == 'refs/heads/main'
     permissions:
       contents: read
       pull-requests: read
@@ -192,8 +200,8 @@ jobs:
               reasons = []
               if n_parents != 1:
                   reasons.append(f"parents={n_parents}")
-              if pr.get("merged") is not True:
-                  reasons.append("merged=false")
+              if not pr.get("merged_at"):
+                  reasons.append("merged_at absent")
               base_ref = (pr.get("base") or {}).get("ref")
               if base_ref != "main":
                   reasons.append(f"base={base_ref}")
