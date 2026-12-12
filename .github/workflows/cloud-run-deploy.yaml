@@ -1,16 +1,24 @@
 name: Cloud Run Production Deploy
 
 # ---------------------------------------------------------------------------
-# Manual production deploy lane — Cloud Run `coach-web-509209` (MADR-0027).
+# Production deploy lane — Cloud Run `coach-web-509209` (MADR-0027).
 #
-# Trigger: workflow_dispatch only (issue #316). main is the only trunk
-# (MADR-0017); the deployed artifact is always an exact GHCR sha256 digest:
-# the `image_tag_or_digest` input (required on dispatch — no default; #411)
-# is resolved via `docker buildx imagetools inspect` and deployed as
-# `@sha256:…`. Release-class tags (`prod`, `latest`, `v*`) are REFUSED at
-# resolution time — they resolve to the LAST RELEASE build, not the current
-# trunk artifact; that stale-release digest caused three live prod incidents
-# (runs 44897761116, 44898471542, 45003393040 — issue #411).
+# Triggers: workflow_dispatch (manual digest path, issue #316) and
+# workflow_run on completed "Deploy Coach Web Image" runs (MADR-0035,
+# issue #488): a successful release build (v* tag push) auto-derives the
+# release tag from the event and resolves both digests from the
+# release-built images; non-release builds (dev/qa lanes, head_branch
+# main) are skipped by the job-level `if:` — workflow_run supports no ref
+# filter at the trigger level. main is the only trunk (MADR-0017); the
+# deployed artifact is always an exact GHCR sha256 digest: the dispatch
+# inputs (both required together on the manual path — no default; #411)
+# are resolved via `docker buildx imagetools inspect` and deployed as
+# `@sha256:…`. Release-class tags (`prod`, `latest`, `v*`) are REFUSED as
+# dispatch inputs at resolution time — they resolve to the LAST RELEASE
+# build, not the current trunk artifact; that stale-release digest caused
+# three live prod incidents (runs 44897761116, 44898471542, 45003393040 —
+# issue #411). The auto path never passes a tag as an input: the tag comes
+# from the workflow_run event and only the resolved digest ships.
 #
 # Sequencing (Sprint 32 consensus, grooming amendment 2026-11-15): the FIRST
 # execution (AC1) must not run before @cyber-security records the AC5 review
@@ -68,13 +76,19 @@ on:
   workflow_dispatch:
     inputs:
       image_tag_or_digest:
-        description: "coach-web image ref on ghcr.io/fpittelo/coach-web — pass the CURRENT TRUNK DIGEST (sha256:…, see docs/admin_guide.md deploy-lane runbook), the dev tag, or a trunk-build sha tag. Release-class tags (prod, latest, v*) are refused (#411)."
-        required: true
+        description: "coach-web image ref on ghcr.io/fpittelo/coach-web — pass the CURRENT TRUNK DIGEST (sha256:…, see docs/admin_guide.md deploy-lane runbook), the dev tag, or a trunk-build sha tag. Release-class tags (prod, latest, v*) are refused (#411). Leave BOTH inputs empty to auto-deploy the last successful v* release build (MADR-0035)."
+        required: false
         type: string
       landing_image_tag_or_digest:
-        description: "coach-web-landing image ref on ghcr.io/fpittelo/coach-web-landing — pass the CURRENT TRUNK DIGEST (sha256:…) or the dev tag. Release-class tags (prod, latest, v*) are refused (#411 + MADR-0031 C6). Every deploy ships both surfaces; the landing gates always assert live."
-        required: true
+        description: "coach-web-landing image ref on ghcr.io/fpittelo/coach-web-landing — pass the CURRENT TRUNK DIGEST (sha256:…) or the dev tag. Release-class tags (prod, latest, v*) are refused (#411 + MADR-0031 C6). Every deploy ships both surfaces; the landing gates always assert live. Leave BOTH inputs empty for the release auto path (MADR-0035)."
+        required: false
         type: string
+  # Release-triggered auto path (MADR-0035, #488): fires for EVERY completed
+  # "Deploy Coach Web Image" run — the job-level `if:` below is the ref and
+  # conclusion filter (workflow_run supports no ref filter at trigger level).
+  workflow_run:
+    workflows: ["Deploy Coach Web Image"]
+    types: [completed]
 
 permissions:
   contents: read
@@ -123,6 +137,20 @@ jobs:
     name: Pre-flight + deploy 3-container pod to Cloud Run
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    # Trigger filter (MADR-0035, #488): `workflow_run` fires for EVERY
+    # completed "Deploy Coach Web Image" run and supports no ref filter at
+    # the trigger level, so the job-level `if:` is the ref filter — manual
+    # dispatches always run; automatic runs proceed only for SUCCESSFUL
+    # release builds (head_branch = the pushed v* tag; `types: [completed]`
+    # fires for failed builds too). Dev/qa lane builds (head_branch main)
+    # are skipped as 0-job runs — no approval prompt, no GCP auth (AC4).
+    # The environment gate below is per-JOB, so a workflow_run trigger
+    # cannot bypass the one-approval-per-deploy contract (MADR-0027 Am. 0001).
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      startsWith(github.event.workflow_run.head_branch, 'v'))
     # Explicit @fpittelo approval gate — one approval per deploy run.
     environment: gcp-cloud-run
     steps:
@@ -136,9 +164,52 @@ jobs:
         id: resolve
         env:
           IMAGE_INPUT: ${{ inputs.image_tag_or_digest }}
+          LANDING_INPUT: ${{ inputs.landing_image_tag_or_digest }}
+          RELEASE_TAG_CANDIDATE: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
           repo="ghcr.io/fpittelo/coach-web"
+          # Three-state input guard (MADR-0035, #488) — BEFORE the #411
+          # refusal and any registry access:
+          #   both empty + workflow_run → auto path: derive RELEASE_TAG from
+          #     the event head_branch (a v* release tag; the job-level `if:`
+          #     already filtered non-v builds — this in-step guard is
+          #     defense in depth) and resolve the digest from the
+          #     release-built image tag;
+          #   both empty + workflow_dispatch → fail fast: no ambiguous
+          #     `repo:` ref may reach imagetools;
+          #   exactly one empty → fail fast: every deploy ships both
+          #     surfaces (MADR-0031);
+          #   both non-empty → the #411-guarded manual path below, untouched.
+          auto_tag=""
+          if [[ -z "${IMAGE_INPUT}" && -z "${LANDING_INPUT}" ]]; then
+            if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_run" ]]; then
+              if ! [[ "${RELEASE_TAG_CANDIDATE}" =~ ^v[0-9] ]]; then
+                echo "::error::Auto path: workflow_run head_branch '${RELEASE_TAG_CANDIDATE}' is not a v* release tag — refusing to resolve (MADR-0035)."
+                exit 1
+              fi
+              auto_tag="${RELEASE_TAG_CANDIDATE}"
+              echo "release_tag=${auto_tag}" >> "$GITHUB_OUTPUT"
+              echo "Auto path (MADR-0035): release tag ${auto_tag} derived from the workflow_run event — resolving the digest from the release-built image."
+            else
+              echo "::error::Both image inputs are empty on a manual dispatch — pass both digests (manual) or push a v* release tag (auto) (MADR-0035)."
+              exit 1
+            fi
+          elif [[ -z "${IMAGE_INPUT}" || -z "${LANDING_INPUT}" ]]; then
+            echo "::error::console and landing inputs are required together — every deploy ships both surfaces (MADR-0031); pass both digests or neither."
+            exit 1
+          fi
+          if [[ -n "${auto_tag}" ]]; then
+            ref="${repo}:${auto_tag}"
+            digest="$(docker buildx imagetools inspect "${ref}" | sed -n 's/^Digest:[[:space:]]*//p' || true)"
+            if ! [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Could not resolve ${ref} to a sha256 digest (got: '${digest}'). The release build must have pushed the ${auto_tag} tag to GHCR."
+              exit 1
+            fi
+            echo "Resolved ${ref} -> ${repo}@${digest}"
+            echo "ref=${repo}@${digest}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           # Stale-release guard (#411, @architect ruling): a release-class tag
           # (`prod`, `latest`, `v*`) resolves to the LAST RELEASE build in
           # GHCR, NOT the current trunk artifact — the `prod` default resolved
@@ -171,9 +242,27 @@ jobs:
         id: resolve-landing
         env:
           IMAGE_INPUT: ${{ inputs.landing_image_tag_or_digest }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
         run: |
           set -euo pipefail
           repo="ghcr.io/fpittelo/coach-web-landing"
+          # Auto path (MADR-0035, #488): the paired three-state guard in the
+          # console resolve step has already validated the input pair and
+          # derived RELEASE_TAG from the workflow_run event; resolve the
+          # landing digest from the SAME release tag (both surfaces ship the
+          # same release build). The #411 refusal below stays verbatim on
+          # the manual path — a release-class tag as an INPUT is refused.
+          if [[ -z "${IMAGE_INPUT}" && -n "${RELEASE_TAG}" ]]; then
+            ref="${repo}:${RELEASE_TAG}"
+            digest="$(docker buildx imagetools inspect "${ref}" | sed -n 's/^Digest:[[:space:]]*//p' || true)"
+            if ! [[ "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Could not resolve ${ref} to a sha256 digest (got: '${digest}'). The release build must have pushed the ${RELEASE_TAG} tag to GHCR."
+              exit 1
+            fi
+            echo "Resolved ${ref} -> ${repo}@${digest}"
+            echo "ref=${repo}@${digest}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           if [[ "${IMAGE_INPUT}" == "prod" || "${IMAGE_INPUT}" == "latest" || "${IMAGE_INPUT}" =~ ^v[0-9] ]]; then
             echo "::error::Release-class tag '${IMAGE_INPUT}' is refused as a landing deploy input (#411 + MADR-0031 C6) — it resolves to the LAST RELEASE image, not the current trunk artifact. Pass the current trunk digest (sha256:…) or the dev tag."
             exit 1
@@ -1460,6 +1549,7 @@ jobs:
       - name: Write job summary
         env:
           PREV_REVISION: ${{ steps.pre.outputs.prev_revision }}
+          RELEASE_TAG: ${{ steps.resolve.outputs.release_tag }}
         run: |
           set -euo pipefail
           revision="$(gcloud run services describe "${SERVICE}" \
@@ -1470,6 +1560,9 @@ jobs:
             echo ""
             echo "| Item | Value |"
             echo "|:---|:---|"
+            if [ -n "${RELEASE_TAG}" ]; then
+              echo "| Release tag | ${RELEASE_TAG} (auto) |"
+            fi
             echo "| Service URL | ${SMOKE_URL} |"
             echo "| coach-web image | ${{ steps.resolve.outputs.ref }} |"
             echo "| coach-mcp image | ${{ steps.sidecars.outputs.coach_mcp_ref }} |"
