@@ -10,6 +10,8 @@ frozen; these tests pin the UI-facing contract end to end, complementing the
 static markup tests in :mod:`tests.test_static_assets`.
 """
 
+import re
+import unicodedata
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -22,9 +24,21 @@ from coach_web.agent import (
     TONE_DIRECTIVES,
     VERBOSITY_DIRECTIVES,
     apply_temporal_anchor,
+    sanitize_untrusted_text,
 )
+from coach_web.agent_settings import STANDING_PREFERENCES_MAX_CHARS
 from coach_web.conversation_context import CROSS_THREAD_BRIEF_BEGIN
 from tests.test_agent_settings_api import _probe_client, _streamed_text
+
+STATIC_DIR = Path(__file__).resolve().parents[1] / "src" / "coach_web" / "static"
+
+
+def _starter_standing_preferences() -> str:
+    """Return the exact starter-habit preset shipped in ``static/app.js`` (#439)."""
+    script = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    match = re.search(r'const STARTER_STANDING_PREFERENCES = "([^"]*)";', script)
+    assert match is not None, "STARTER_STANDING_PREFERENCES must exist in app.js"
+    return match.group(1)
 
 
 def _ui_payload(**overrides: Any) -> dict[str, Any]:
@@ -126,3 +140,53 @@ class TestSaveThenNextReply:
             assert directive not in after_reset
         assert CROSS_THREAD_BRIEF_BEGIN in after_reset
         assert after_reset.endswith(REASSERT_CLAUSE)
+
+
+class TestStarterHabitPreset:
+    """AC2: the starter-habit preset round-trips through the real save seam."""
+
+    def test_preset_round_trips_unchanged_through_the_save_seam(self, migrated_db: Path) -> None:
+        """PUT stores + echoes the exact preset; sanitize mutates nothing."""
+        preset = _starter_standing_preferences()
+
+        assert len(preset) < STANDING_PREFERENCES_MAX_CHARS
+        assert sanitize_untrusted_text(preset, max_chars=STANDING_PREFERENCES_MAX_CHARS) == preset
+        assert not any(unicodedata.category(ch) == "Cc" for ch in preset)
+
+        with _probe_client() as client:
+            put_response = client.put(
+                "/api/admin/agent-settings",
+                json=_ui_payload(standing_preferences=preset),
+            )
+            reply = _streamed_text(client)
+
+        assert put_response.status_code == 200
+        body = put_response.json()
+        assert body["standing_preferences"] == preset
+        assert body["environment_preference"] == "indoor_first"
+        assert STANDING_PREFERENCES_BLOCK_BEGIN in reply
+        assert f"| {preset}" in reply
+        assert ENVIRONMENT_DIRECTIVES["indoor_first"] in reply
+
+    def test_preset_delete_returns_the_core_prompt(self, migrated_db: Path) -> None:
+        """DELETE (reset) leaves the reply byte-identical to the core defaults."""
+        preset = _starter_standing_preferences()
+
+        with _probe_client() as client:
+            put_response = client.put(
+                "/api/admin/agent-settings",
+                json=_ui_payload(standing_preferences=preset),
+            )
+            delete_response = client.delete("/api/admin/agent-settings")
+            client.post("/api/conversation/reset")
+            reply = _streamed_text(client)
+
+        assert put_response.status_code == 200
+        assert delete_response.status_code == 200
+        assert delete_response.json()["standing_preferences"] is None
+        assert delete_response.json()["environment_preference"] is None
+        assert reply.startswith(apply_temporal_anchor(DEFAULT_SYSTEM_PROMPT, date.today()))
+        assert preset not in reply
+        assert STANDING_PREFERENCES_BLOCK_BEGIN not in reply
+        for directive in ENVIRONMENT_DIRECTIVES.values():
+            assert directive not in reply

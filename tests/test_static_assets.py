@@ -4961,6 +4961,71 @@ class TestAgentSettingsSectionContract:
         assert "schedul" in note.lower()
         assert "medical" in note.lower()
 
+    def _starter_standing_preferences(self) -> str:
+        """Return the client starter-habit preset literal (#439 AC1)."""
+        script = self._script()
+        match = re.search(r'const STARTER_STANDING_PREFERENCES = "([^"]*)";', script)
+        assert match is not None, "STARTER_STANDING_PREFERENCES must exist in app.js"
+        return match.group(1)
+
+    def test_starter_habit_preset_fits_the_standing_cap(self) -> None:
+        """AC1: the preset template is concise and within the 1000-char cap."""
+        preset = self._starter_standing_preferences()
+
+        assert preset == preset.strip()
+        assert 0 < len(preset) <= 500
+        assert len(preset) <= 1000
+        # Non-medical schedule + modality habits only (MADR-0026 C1).
+        for token in ("rest", "Zwift", "Kettlebell"):
+            assert token in preset, token
+
+    def test_starter_habit_action_populates_both_fields_without_auto_save(self) -> None:
+        """AC1: one action fills env + standing prefs; Save stays explicit."""
+        section = self._section()
+        script = self._script()
+        load = _rule_block(script, "loadStarterHabits()")
+        apply_block = _rule_block(script, "applyStarterHabits()")
+
+        assert "Load starter habits" in section
+        assert '@click="loadStarterHabits()"' in section
+        assert 'this.agentSettingsForm.environment_preference = "indoor_first"' in apply_block
+        assert (
+            "this.agentSettingsForm.standing_preferences = STARTER_STANDING_PREFERENCES"
+            in apply_block
+        )
+        # The action never persists — the owner reviews and clicks Save.
+        assert "fetch(" not in load
+        assert "fetch(" not in apply_block
+
+    def test_starter_habit_action_never_silently_clobbers_existing_text(self) -> None:
+        """AC1: non-empty standing text requires the confirm step (no clobber)."""
+        section = self._section()
+        script = self._script()
+        load = _rule_block(script, "loadStarterHabits()")
+        open_block = _rule_block(script, "openSettings()")
+        close_block = _rule_block(script, "closeSettings()")
+
+        assert 'this.agentSettingsForm.standing_preferences.trim() !== ""' in load
+        assert "this.agentSettingsStarterArmed = true" in load
+        # The guarded branch only arms; it never writes the preset itself.
+        assert "STARTER_STANDING_PREFERENCES" not in load
+        assert "this.applyStarterHabits()" in load
+        assert 'x-show="agentSettingsStarterArmed"' in section
+        assert '@click="applyStarterHabits()"' in section
+        # The confirm gate never survives the modal.
+        assert "this.agentSettingsStarterArmed = false" in open_block
+        assert "this.agentSettingsStarterArmed = false" in close_block
+
+    def test_starter_habit_action_uses_safe_alpine_bindings(self) -> None:
+        """AC1/B9: x-model/x-text only — the page keeps one x-html binding."""
+        section = self._section()
+
+        assert '@click="loadStarterHabits()"' in section
+        assert "x-html" not in section
+        assert self._html().count("x-html") == 1
+        for handler in ("onclick=", "onchange=", "oninput="):
+            assert handler not in section.lower(), handler
+
     def test_standing_overflow_disables_save(self) -> None:
         """AC3: an over-1000 standing preference disables Save client-side."""
         section = self._section()
