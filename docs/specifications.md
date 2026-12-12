@@ -70,7 +70,6 @@ coach-web/
 │       ├── app.py          # Streamlit main entry point
 │       ├── config.py       # Pydantic Settings (env vars)
 │       ├── mcp_client.py   # MCP Python SDK client wrapper
-│       ├── github_client.py# GitHub API client for training plans
 │       ├── dashboard.py    # Readiness dashboard components
 │       ├── plans.py        # Weekly training plan viewer
 │       ├── chat.py         # Coach chat interface
@@ -80,7 +79,6 @@ coach-web/
 │   ├── conftest.py         # Shared fixtures
 │   ├── test_config.py
 │   ├── test_mcp_client.py
-│   ├── test_github_client.py
 │   ├── test_dashboard.py
 │   ├── test_plans.py
 │   └── test_chat.py

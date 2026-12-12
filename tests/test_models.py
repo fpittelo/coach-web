@@ -12,7 +12,6 @@ from coach_web.models import (
     FitnessTrendPoint,
     PlanProposal,
     ReadinessMetrics,
-    TrainingPlan,
 )
 
 
@@ -68,43 +67,6 @@ class TestReadinessMetrics:
     def test_field_descriptions(self) -> None:
         """Each field has a description."""
         fields = ReadinessMetrics.model_fields
-        for name in fields:
-            assert fields[name].description, f"Field {name} lacks a description"
-
-
-class TestTrainingPlan:
-    """TrainingPlan schema validation."""
-
-    def test_valid_creation(self) -> None:
-        """A valid TrainingPlan instance can be created."""
-        plan = TrainingPlan(
-            number=1,
-            title="Training Plan: 2026-W37",
-            body="Build phase.",
-            created_at="2026-09-01T10:00:00Z",
-            week_id="2026-W37",
-        )
-
-        assert plan.number == 1
-        assert plan.title == "Training Plan: 2026-W37"
-        assert plan.body == "Build phase."
-        assert plan.created_at == "2026-09-01T10:00:00Z"
-        assert plan.week_id == "2026-W37"
-
-    def test_week_id_validation(self) -> None:
-        """week_id must match the ISO week pattern extracted from the title."""
-        with pytest.raises(ValidationError):
-            TrainingPlan(
-                number=1,
-                title="Training Plan: 2026-W37",
-                body="Build phase.",
-                created_at="2026-09-01T10:00:00Z",
-                week_id="not-a-week",
-            )
-
-    def test_field_descriptions(self) -> None:
-        """Each field has a description."""
-        fields = TrainingPlan.model_fields
         for name in fields:
             assert fields[name].description, f"Field {name} lacks a description"
 

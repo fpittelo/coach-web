@@ -89,21 +89,6 @@ class AthleteProfile(BaseModel):
     resting_hr: int = Field(..., description="Resting heart rate in bpm", ge=0)
 
 
-class TrainingPlan(BaseModel):
-    """A weekly training plan represented as a GitHub issue."""
-
-    number: int = Field(..., description="GitHub issue number")
-    title: str = Field(..., description="GitHub issue title")
-    body: str = Field(..., description="GitHub issue body")
-    created_at: str = Field(..., description="ISO 8601 creation timestamp")
-    week_id: str = Field(..., description="ISO week identifier (YYYY-WNN)")
-
-    @field_validator("week_id")
-    @classmethod
-    def _validate_week_id(cls, value: str) -> str:
-        return _validate_iso_week(value)
-
-
 AGENT_MESSAGE_MAX_LENGTH = 8000
 """Hard cap on a single user message (characters) at the SSE boundary."""
 
@@ -259,7 +244,7 @@ class PlanApprovalRequest(BaseModel):
 class ApprovalStepResult(BaseModel):
     """Outcome of a single side effect performed during plan approval."""
 
-    step: Literal["intervals_event", "github_commit"] = Field(
+    step: Literal["intervals_event"] = Field(
         ...,
         description="Side effect identifier",
     )
@@ -279,7 +264,7 @@ class PlanApprovalResponse(BaseModel):
 
     status: Literal["approved", "partial", "failed"] = Field(
         ...,
-        description="Overall approval status",
+        description="Overall approval status (``partial`` is reserved, never emitted)",
     )
     plan_title: str = Field(..., description="Approved plan title")
     week_id: str = Field(..., description="ISO week identifier (YYYY-WNN)")

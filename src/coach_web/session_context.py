@@ -165,8 +165,8 @@ def classify_session_domain(
     today-anchored normalization that absorbs the LLM's ``oldest``-window
     jitter (``2026-11-16`` vs ``2026-11-15``, ``2026-10-22`` vs
     ``2026-10-11``). An explicit historical archive query
-    (``newest < today - 1 day``), a drill-down tool, a ``github-mcp`` tool or
-    a synthetic proposal tool is a non-baseline pass-through.
+    (``newest < today - 1 day``), a drill-down tool or a synthetic proposal
+    tool is a non-baseline pass-through.
     """
     domain = _TOOL_DOMAIN.get(_raw_tool_name(tool_name))
     if domain is None:

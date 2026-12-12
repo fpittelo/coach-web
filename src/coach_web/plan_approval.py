@@ -1,18 +1,19 @@
 """Plan approval orchestration for Coach Web.
 
-Approving a plan proposal performs two independent side effects:
+Approving a plan proposal performs exactly ONE side effect (MADR-0033): it
+schedules the structured workout on Intervals.icu through ``coach-mcp``
+(``intervals_create_event``). The former Markdown commit to a training
+repository is retired with the second tool server.
 
-1. Schedule the structured workout on Intervals.icu through ``coach-mcp``
-   (``intervals_create_event``).
-2. Commit a Markdown rendition of the plan to the training repository through
-   ``github-mcp`` (``create_or_update_file``).
-
-Both side effects are attempted independently so a partial failure still
-reports exactly what succeeded and what did not.
+Every attempt emits one dedicated structured approval log line (MADR-0033
+Appendix B, condition C1) — metadata only, never plan prose.
 """
 
 import json
-from datetime import date as date_type
+import logging
+import re
+import time
+from datetime import UTC, date, datetime
 from typing import Any, Literal, Protocol
 
 from coach_web.models import (
@@ -22,26 +23,25 @@ from coach_web.models import (
     WorkoutStep,
 )
 
+logger = logging.getLogger(__name__)
+
 COACH_CREATE_EVENT_TOOL = "coach-mcp__intervals_create_event"
 """Namespaced coach-mcp tool that schedules an Intervals.icu event."""
-
-GITHUB_COMMIT_FILE_TOOL = "github-mcp__create_or_update_file"
-"""Namespaced github-mcp tool that commits a single file."""
-
-DEFAULT_PLAN_REPO = "fpittelo/coach"
-"""Repository receiving the Markdown training plan."""
-
-DEFAULT_PLAN_BRANCH = "main"
-"""Branch receiving the Markdown training plan."""
-
-DEFAULT_PLAN_DIRECTORY = "plans"
-"""Directory inside the repository holding the Markdown plans."""
 
 EVENT_START_TIME = "08:00:00"
 """Local start time assigned to a scheduled workout."""
 
-ApprovalStep = Literal["intervals_event", "github_commit"]
+ApprovalStep = Literal["intervals_event"]
 """Identifier of an approval side effect."""
+
+ApprovalOutcome = Literal["approved", "failed", "refused"]
+"""Emitted approval outcomes (``partial`` is reserved, never emitted)."""
+
+PLAN_APPROVAL_EVENT = "plan_approval"
+"""Value of the ``event=`` field on the structured approval log line (C1)."""
+
+_EVENT_ID_LOG_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+"""Structural event-id shape safe to log (mirrors ``agent._safe_event_id_for_log``)."""
 
 
 class ToolExecutor(Protocol):
@@ -61,7 +61,7 @@ def resolve_plan_date(plan: PlanProposal) -> str:
     if plan.date:
         return plan.date
     year, week = plan.week_id.split("-W")
-    return date_type.fromisocalendar(int(year), int(week), 1).isoformat()
+    return date.fromisocalendar(int(year), int(week), 1).isoformat()
 
 
 def build_workout_doc(plan: PlanProposal) -> str:
@@ -94,105 +94,84 @@ def build_event_arguments(plan: PlanProposal, target_date: str) -> dict[str, Any
     return arguments
 
 
-def build_plan_markdown(plan: PlanProposal, target_date: str) -> str:
-    """Render a plan proposal as a Markdown document."""
-    lines = [
-        f"# {plan.title}",
-        "",
-        f"- **Week:** {plan.week_id}",
-        f"- **Date:** {target_date}",
-        f"- **Duration:** {_format_duration(_total_minutes(plan))}",
-        "",
-        "## Summary",
-        "",
-        plan.summary,
-    ]
-    if plan.rationale:
-        lines += ["", "## Rationale", "", plan.rationale]
-    if plan.steps:
-        lines += [
-            "",
-            "## Intervals",
-            "",
-            "| Interval | Duration | Target | Cadence |",
-            "|:---|:---|:---|:---|",
-        ]
-        for step in plan.steps:
-            target = _format_target(step) or "—"
-            cadence = f"{step.cadence_rpm} rpm" if step.cadence_rpm is not None else "—"
-            lines.append(
-                f"| {step.label} | {_format_duration(step.duration_minutes)} "
-                f"| {target} | {cadence} |"
-            )
-    lines.append("")
-    return "\n".join(lines)
+def _approval_correlation_id(plan: PlanProposal, target_date: str) -> str:
+    """Return the C1 correlation id when the flow persists no draft row.
+
+    The single-plan approval flow writes no ``plan_drafts`` row (that store
+    belongs to ``POST /api/week/approve``), so the stable correlation id is
+    the ISO week identifier plus the resolved target date.
+    """
+    return f"{plan.week_id}:{target_date}"
+
+
+def _safe_event_id_for_log(event_id: str | None) -> str | None:
+    """Return *event_id* only when it matches the structural safe shape."""
+    if event_id is None or _EVENT_ID_LOG_PATTERN.fullmatch(event_id) is None:
+        return None
+    return event_id
+
+
+def log_plan_approval(
+    plan: PlanProposal,
+    target_date: str,
+    *,
+    intervals_event_id: str | None,
+    outcome: ApprovalOutcome,
+    duration_ms: float,
+) -> None:
+    """Emit the C1 metadata-only structured approval log line.
+
+    One line per approval attempt (approved, failed or refused) carrying the
+    correlation id, the sanitized Intervals.icu event id, the outcome, a UTC
+    ISO-8601 timestamp and the duration. Plan prose, summaries, rationales,
+    workout text, raw arguments and secrets are never logged (MADR-0034 C6).
+    """
+    logger.info(
+        "plan approval event=%s plan_draft_id=%s intervals_event_id=%s outcome=%s "
+        "timestamp=%s duration_ms=%.1f",
+        PLAN_APPROVAL_EVENT,
+        _approval_correlation_id(plan, target_date),
+        _safe_event_id_for_log(intervals_event_id) or "-",
+        outcome,
+        datetime.now(UTC).isoformat(),
+        duration_ms,
+    )
 
 
 async def approve_plan(
     hub: ToolExecutor,
     plan: PlanProposal,
-    *,
-    repo: str = DEFAULT_PLAN_REPO,
-    branch: str = DEFAULT_PLAN_BRANCH,
-    directory: str = DEFAULT_PLAN_DIRECTORY,
 ) -> PlanApprovalResponse:
-    """Execute both approval side effects and aggregate their outcomes."""
+    """Execute the scheduling side effect and report its outcome."""
+    started = time.monotonic()
     target_date = resolve_plan_date(plan)
-    steps: list[ApprovalStepResult] = []
 
     event_raw = await hub.execute_tool(
         COACH_CREATE_EVENT_TOOL,
         build_event_arguments(plan, target_date),
     )
-    steps.append(_step_result("intervals_event", event_raw))
+    step = _step_result("intervals_event", event_raw)
+    steps = [step]
+    # ``partial`` stays reserved in the response Literal (MADR-0033) but the
+    # single-step flow can only emit these two outcomes.
+    outcome: Literal["approved", "failed"] = "approved" if step.success else "failed"
 
-    steps.append(await _commit_markdown(hub, plan, target_date, repo, branch, directory))
-
-    successes = sum(1 for step in steps if step.success)
-    status: Literal["approved", "partial", "failed"]
-    if successes == len(steps):
-        status = "approved"
-    elif successes:
-        status = "partial"
-    else:
-        status = "failed"
+    event_id = step.detail.get("id") if step.success else None
+    log_plan_approval(
+        plan,
+        target_date,
+        intervals_event_id=event_id if isinstance(event_id, str) else None,
+        outcome=outcome,
+        duration_ms=(time.monotonic() - started) * 1000,
+    )
 
     return PlanApprovalResponse(
-        status=status,
+        status=outcome,
         plan_title=plan.title,
         week_id=plan.week_id,
         date=target_date,
         steps=steps,
     )
-
-
-async def _commit_markdown(
-    hub: ToolExecutor,
-    plan: PlanProposal,
-    target_date: str,
-    repo: str,
-    branch: str,
-    directory: str,
-) -> ApprovalStepResult:
-    """Commit the Markdown plan through github-mcp, validating the repo slug."""
-    owner, _, name = repo.partition("/")
-    if not owner or not name:
-        return ApprovalStepResult(
-            step="github_commit",
-            success=False,
-            error=f"Invalid repository slug: {repo!r}",
-        )
-
-    arguments: dict[str, Any] = {
-        "owner": owner,
-        "repo": name,
-        "path": f"{directory.strip('/')}/{plan.week_id}.md",
-        "content": build_plan_markdown(plan, target_date),
-        "message": f"docs(plan): add {plan.week_id} training plan ({plan.title})",
-        "branch": branch,
-    }
-    raw = await hub.execute_tool(GITHUB_COMMIT_FILE_TOOL, arguments)
-    return _step_result("github_commit", raw)
 
 
 def _step_result(step: ApprovalStep, raw: str) -> ApprovalStepResult:
@@ -218,17 +197,6 @@ def _total_minutes(plan: PlanProposal) -> float:
 def _format_duration(minutes: float) -> str:
     """Format a duration in minutes using the compact ``15m`` notation."""
     return f"{minutes:g}m"
-
-
-def _format_target(step: WorkoutStep) -> str:
-    """Format a step's power target for the Markdown table, preferring watts."""
-    if step.target_power_watts is not None:
-        if step.target_power_pct is not None:
-            return f"{step.target_power_watts} W ({step.target_power_pct:g}%)"
-        return f"{step.target_power_watts} W"
-    if step.target_power_pct is not None:
-        return f"{step.target_power_pct:g}%"
-    return ""
 
 
 def _format_dsl_target(step: WorkoutStep) -> str:

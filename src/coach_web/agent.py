@@ -140,8 +140,8 @@ product — the warning never aborts the stream."""
 DEFAULT_SYSTEM_PROMPT = (
     "You are Coach Web, an expert endurance cycling coach embedded in Frederic's "
     "personal training cockpit. Always ground your advice in the athlete's real data "
-    "by calling the available tools (Intervals.icu readiness, fitness and calendar; "
-    "GitHub training-plan issues) before making recommendations; metrics already "
+    "by calling the available tools (Intervals.icu readiness, fitness and calendar) "
+    "before making recommendations; metrics already "
     "retained in this conversation's session metrics block count as established "
     "real tool data for this conversation, so build directly on them without "
     "re-fetching them and without re-introducing or re-summarising them as newly "
@@ -788,8 +788,8 @@ COACH_MCP_READ_TOOLS: frozenset[str] = frozenset(
 """Allow-list of coach-mcp READ tools the model may see (#248 B1, ADR-0010 / #87-C7).
 
 The list is explicit (allow-list, not deny-list) so a new upstream write tool
-stays invisible by default. github-mcp tools are unaffected — its writes serve
-the designed plan-persistence flow.
+stays invisible by default. It is also the dispatch allow-list: every call
+whose raw name is outside it is refused before the hub (#442, MADR-0033 C6).
 """
 
 COACH_MCP_EVENT_WRITE_TOOLS: frozenset[str] = frozenset(
@@ -833,10 +833,12 @@ _EVENT_ID_LOG_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 def filter_model_tools(hub_tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Filter the hub catalogue down to the model-allowed toolset (#248 B1).
 
-    coach-mcp contributes its READ allow-list plus the three #466 event
-    writes; every other coach-mcp tool is dropped. github-mcp tools pass
-    through untouched, as do the synthetic proposal tools appended after this
-    filter. Schemas without a usable function name are dropped defensively.
+    The filter is the symmetric advertisement half of the #442 C6 predicate: a
+    schema is advertised only when its namespaced name is ``coach-mcp__<tool>``
+    with the tool on :data:`COACH_MCP_ALLOWED_TOOLS`. Every other coach-mcp
+    tool, every schema from another server and every schema without a usable
+    function name are dropped — never passed through. The synthetic proposal
+    tools are appended after this filter, outside the hub catalogue.
     """
     allowed: list[dict[str, Any]] = []
     for schema in hub_tools:
@@ -844,44 +846,30 @@ def filter_model_tools(hub_tools: list[dict[str, Any]]) -> list[dict[str, Any]]:
         name = function.get("name") if isinstance(function, dict) else None
         if not isinstance(name, str) or not name:
             continue
-        server, _, raw_name = name.partition(NAMESPACE_SEPARATOR)
-        if server == COACH_SERVER and raw_name not in COACH_MCP_ALLOWED_TOOLS:
+        server, separator, raw_name = name.partition(NAMESPACE_SEPARATOR)
+        if not separator or server != COACH_SERVER:
+            continue
+        if raw_name not in COACH_MCP_ALLOWED_TOOLS:
             continue
         allowed.append(schema)
     return allowed
 
 
-def _dispatch_allow_list_refusal(
-    tool_name: str,
-    hub_tools: list[dict[str, Any]],
-) -> str | None:
+def _dispatch_allow_list_refusal(tool_name: str) -> str | None:
     """Return the dispatch refusal for *tool_name*, or ``None`` to proceed (#252).
 
-    The #248 toolset filter hides non-allowed coach-mcp tools from the
-    advertised tools, but the dispatch path resolves whatever name the model
-    emits — a prompt-injected write call by raw or namespaced name would still
-    reach the sidecar. This guard re-checks the SAME allow-list
-    (``COACH_MCP_ALLOWED_TOOLS``) at the dispatch boundary: a coach-mcp tool
-    that is not allowed is refused before ``execute_tool`` is ever called.
-    github-mcp tools and the synthetic proposal tools are unaffected.
+    The #248 toolset filter hides non-allowed tools from the advertised set,
+    but the dispatch path resolves whatever name the model emits — a
+    prompt-injected write call by raw or namespaced name would still reach the
+    sidecar. The #442 C6 predicate is INVERTED and fail-closed: refuse iff the
+    server half is not :data:`COACH_SERVER` OR the raw name is outside
+    :data:`COACH_MCP_ALLOWED_TOOLS`. A name without the ``__`` separator has no
+    server half and is therefore refused — no raw-name resolution remains. The
+    synthetic proposal tools dispatch before this refusal by exact equality on
+    their constants and are explicitly unaffected (no exemption logic here).
     """
     server, separator, raw_name = tool_name.partition(NAMESPACE_SEPARATOR)
-    if separator:
-        refused = server == COACH_SERVER and raw_name not in COACH_MCP_ALLOWED_TOOLS
-    else:
-        # Raw form: mirror the hub's unique-raw-name resolution over the hub
-        # catalogue — refuse only when the name resolves to coach-mcp alone.
-        servers: set[str] = set()
-        for schema in hub_tools:
-            function = schema.get("function") if isinstance(schema, dict) else None
-            name = function.get("name") if isinstance(function, dict) else None
-            if not isinstance(name, str) or not name:
-                continue
-            candidate_server, sep, candidate_raw = name.partition(NAMESPACE_SEPARATOR)
-            if sep and candidate_raw == tool_name:
-                servers.add(candidate_server)
-        refused = servers == {COACH_SERVER} and tool_name not in COACH_MCP_ALLOWED_TOOLS
-    if not refused:
+    if separator and server == COACH_SERVER and raw_name in COACH_MCP_ALLOWED_TOOLS:
         return None
     return json.dumps({"error": f"Tool '{tool_name}' is not available"})
 
@@ -983,28 +971,6 @@ def _event_write_refusal(
         )
         return json.dumps({"error": EVENT_DESCRIPTION_GUARD_REFUSAL})
     return None
-
-
-def _is_coach_tool(tool_name: str, hub_tools: list[dict[str, Any]]) -> bool:
-    """Return True when *tool_name* resolves to a coach-mcp catalogue entry."""
-    server, raw_name = _split_tool_name(tool_name)
-    if server is not None:
-        return server == COACH_SERVER
-    for schema in hub_tools:
-        function = schema.get("function") if isinstance(schema, dict) else None
-        name = function.get("name") if isinstance(function, dict) else None
-        if not isinstance(name, str):
-            continue
-        candidate_server, sep, candidate_raw = name.partition(NAMESPACE_SEPARATOR)
-        if sep and candidate_raw == raw_name and candidate_server == COACH_SERVER:
-            return True
-    return False
-
-
-def _is_coach_get_event(tool_name: str, hub_tools: list[dict[str, Any]]) -> bool:
-    """Return True when *tool_name* is the coach-mcp event verification read."""
-    _, raw_name = _split_tool_name(tool_name)
-    return raw_name == "intervals_get_event" and _is_coach_tool(tool_name, hub_tools)
 
 
 def _record_verified_event_id(
@@ -1141,7 +1107,7 @@ _MAX_ITERATIONS_SYNTHESIS_PROMPT: Final[str] = (
 
 
 class CoachAgent:
-    """Autonomous agent loop bridging OpenRouter and the dual MCP hub."""
+    """Autonomous agent loop bridging OpenRouter and the MCP hub."""
 
     def __init__(
         self,
@@ -1270,7 +1236,7 @@ class CoachAgent:
                     for event in rpe_events:
                         yield event
                 else:
-                    refusal = _dispatch_allow_list_refusal(call["name"], hub_tools)
+                    refusal = _dispatch_allow_list_refusal(call["name"])
                     if refusal is not None:
                         # Dispatch-boundary allow-list (#252): the model sees a
                         # static refusal and the call is never executed; the
@@ -1282,10 +1248,7 @@ class CoachAgent:
                         result = refusal
                     else:
                         _, raw_name = _split_tool_name(call["name"])
-                        is_event_write = raw_name in COACH_MCP_EVENT_WRITE_TOOLS and _is_coach_tool(
-                            call["name"], hub_tools
-                        )
-                        if is_event_write:
+                        if raw_name in COACH_MCP_EVENT_WRITE_TOOLS:
                             # Pre-hub deterministic event-write guards (#466):
                             # C1 mutation budget, C2 verified-event gate, C4
                             # description/workout preservation. Refusals are
@@ -1351,7 +1314,7 @@ class CoachAgent:
                                     )
                                     for event in collector.card_events(call["name"], result):
                                         yield event
-                        if _is_coach_get_event(call["name"], hub_tools):
+                        if raw_name == "intervals_get_event":
                             _record_verified_event_id(verified_event_ids, arguments, result)
                 yield AgentEvent(
                     type="tool_result",

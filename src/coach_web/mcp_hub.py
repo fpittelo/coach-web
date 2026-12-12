@@ -1,10 +1,11 @@
-"""Dual MCP client hub aggregating the coach-mcp and github-mcp tool servers.
+"""MCP client hub for the single coach-mcp tool server (MADR-0033, #442).
 
-The hub owns one :class:`~coach_web.mcp_client.MCPClient` per upstream server,
-merges their tool catalogues into a single OpenAI/OpenRouter-compatible schema
-list, and routes tool executions back to the owning server. Failures are
-degraded gracefully: a single unreachable server never takes the hub down, and
-every runtime error is surfaced to the agent loop as a structured JSON string.
+The hub owns exactly one :class:`~coach_web.mcp_client.MCPClient` — the
+Intervals.icu sidecar — namespaces its catalogue into an OpenAI/OpenRouter-
+compatible schema list, and routes tool executions back to it. Plan storage is
+Intervals.icu-only (MADR-0033): no second tool server is wired, every runtime
+error is surfaced to the agent loop as a structured JSON string, and an
+unreachable coach-mcp raises a typed :class:`MCPHubError`.
 """
 
 import asyncio
@@ -22,10 +23,7 @@ from coach_web.mcp_client import MCPClient, MCPConnectionError
 logger = logging.getLogger(__name__)
 
 COACH_SERVER = "coach-mcp"
-"""Logical name of the Intervals.icu gateway server."""
-
-GITHUB_SERVER = "github-mcp"
-"""Logical name of the GitHub gateway server."""
+"""Logical name of the Intervals.icu gateway server — the only server."""
 
 NAMESPACE_SEPARATOR = "__"
 """Separator used to namespace tool names as ``<server><sep><tool>``."""
@@ -46,121 +44,75 @@ _SCHEMA_GATE_WARNING = (
 
 
 class MCPHubError(Exception):
-    """Raised when the hub cannot establish a connection to any MCP server."""
+    """Raised when the hub cannot establish a connection to the MCP server."""
 
 
 class MCPClientHub:
-    """Manage concurrent MCP sessions for coach-mcp and github-mcp."""
+    """Manage the single coach-mcp MCP session."""
 
-    def __init__(
-        self,
-        coach_url: str,
-        github_url: str,
-        *,
-        github_token: str | None = None,
-        call_timeout: float = 30.0,
-    ) -> None:
-        """Create the hub and its per-server clients."""
+    def __init__(self, coach_url: str, *, call_timeout: float = 30.0) -> None:
+        """Create the hub and its coach-mcp client."""
         self.coach_url = coach_url
-        self.github_url = github_url
         self.call_timeout = call_timeout
-        self._clients: dict[str, MCPClient] = {
-            COACH_SERVER: MCPClient(coach_url),
-            GITHUB_SERVER: MCPClient(github_url, auth_token=github_token),
-        }
+        self._client = MCPClient(coach_url)
         self._connected: set[str] = set()
-        self._connection_errors: dict[str, str] = {}
         self._tools: dict[str, Tool] = {}
-        self._tool_servers: dict[str, str] = {}
         self._raw_to_namespaced: dict[str, str] = {}
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "MCPClientHub":
         """Build a hub from application settings."""
-        return cls(
-            settings.COACH_MCP_URL,
-            settings.GITHUB_MCP_URL,
-            github_token=settings.GITHUB_TOKEN,
-        )
+        return cls(settings.COACH_MCP_URL)
 
     @property
     def connected_servers(self) -> set[str]:
         """Return the set of currently connected server names."""
         return set(self._connected)
 
-    @property
-    def connection_errors(self) -> dict[str, str]:
-        """Return the last connection error per unreachable server."""
-        return dict(self._connection_errors)
-
     async def connect(self) -> None:
-        """Connect to every configured server, tolerating partial failures.
+        """Connect to the coach-mcp server and load its tool catalogue.
 
         Raises:
-            MCPHubError: if no server could be reached at all.
+            MCPHubError: if the server cannot be reached.
         """
-        self._connection_errors.clear()
-        for name, client in self._clients.items():
-            try:
-                await client.connect()
-            except MCPConnectionError as exc:
-                self._connection_errors[name] = str(exc)
-                logger.warning("MCP server %s unavailable: %s", name, exc)
-            else:
-                self._connected.add(name)
-
-        if not self._connected:
-            details = "; ".join(f"{name}: {err}" for name, err in self._connection_errors.items())
-            raise MCPHubError(f"Failed to connect to any MCP server: {details}")
-
+        try:
+            await self._client.connect()
+        except MCPConnectionError as exc:
+            logger.warning("MCP server %s unavailable: %s", COACH_SERVER, exc)
+            raise MCPHubError(f"Failed to connect to MCP server {COACH_SERVER}: {exc}") from exc
+        self._connected.add(COACH_SERVER)
         await self._refresh_tools()
 
     async def reconnect(self) -> None:
-        """Tear down and re-establish every server session."""
+        """Tear down and re-establish the server session."""
         await self.close()
         await self.connect()
 
     async def close(self) -> None:
-        """Close every client session and clear the tool registry."""
-        for name, client in reversed(list(self._clients.items())):
-            try:
-                await client.close()
-            except Exception as exc:  # noqa: BLE001 - shutdown must never raise
-                logger.warning("Error closing MCP client %s: %s", name, exc)
+        """Close the client session and clear the tool registry."""
+        try:
+            await self._client.close()
+        except Exception as exc:  # noqa: BLE001 - shutdown must never raise
+            logger.warning("Error closing MCP client %s: %s", COACH_SERVER, exc)
         self._connected.clear()
         self._tools.clear()
-        self._tool_servers.clear()
         self._raw_to_namespaced.clear()
 
     async def _refresh_tools(self) -> None:
-        """Rebuild the merged tool registry from the connected servers."""
+        """Rebuild the tool registry from the connected server."""
         self._tools.clear()
-        self._tool_servers.clear()
         self._raw_to_namespaced.clear()
 
-        raw_servers: dict[str, str] = {}
-        duplicates: set[str] = set()
+        try:
+            tools = await self._client.list_tools()
+        except Exception as exc:  # noqa: BLE001 - a bad listing must not break the hub
+            logger.warning("Failed to list tools for %s: %s", COACH_SERVER, exc)
+            return
 
-        for name in sorted(self._connected):
-            client = self._clients[name]
-            try:
-                tools = await client.list_tools()
-            except Exception as exc:  # noqa: BLE001 - one bad server must not break the hub
-                logger.warning("Failed to list tools for %s: %s", name, exc)
-                continue
-
-            for tool in tools:
-                namespaced = f"{name}{NAMESPACE_SEPARATOR}{tool.name}"
-                self._tools[namespaced] = tool
-                self._tool_servers[namespaced] = name
-                if tool.name in raw_servers:
-                    duplicates.add(tool.name)
-                else:
-                    raw_servers[tool.name] = namespaced
-
-        self._raw_to_namespaced = {
-            raw: namespaced for raw, namespaced in raw_servers.items() if raw not in duplicates
-        }
+        for tool in tools:
+            namespaced = f"{COACH_SERVER}{NAMESPACE_SEPARATOR}{tool.name}"
+            self._tools[namespaced] = tool
+            self._raw_to_namespaced[tool.name] = namespaced
 
     def list_all_tools(self) -> list[dict[str, Any]]:
         """Return every registered tool as an OpenAI/OpenRouter function schema."""
@@ -192,20 +144,18 @@ class MCPClientHub:
         if namespaced is None:
             return self._error(f"Unknown tool: {name}")
 
-        server = self._tool_servers[namespaced]
-        if server not in self._connected:
-            return self._error(f"MCP server '{server}' is not connected")
+        if COACH_SERVER not in self._connected:
+            return self._error(f"MCP server '{COACH_SERVER}' is not connected")
 
         raw_name = namespaced.split(NAMESPACE_SEPARATOR, 1)[1]
         # C5d: caller-owned dicts are never mutated in place — the raw
         # arguments (and every nested dict) are copied before normalization.
         args: dict[str, Any] = copy.deepcopy(arguments) if arguments else {}
-        if server == COACH_SERVER:
-            args = self._apply_default_arguments(namespaced, args)
+        args = self._apply_default_arguments(namespaced, args)
 
         try:
             result = await asyncio.wait_for(
-                self._clients[server].call_tool(raw_name, args),
+                self._client.call_tool(raw_name, args),
                 timeout=self.call_timeout,
             )
         except TimeoutError:
@@ -308,8 +258,8 @@ class MCPClientHub:
         return not has_properties and schema.get("additionalProperties") is not False
 
     def _resolve_tool(self, name: str) -> str | None:
-        """Resolve a namespaced or unique raw tool name to its registry key."""
-        if name in self._tool_servers:
+        """Resolve a namespaced or raw tool name to its registry key."""
+        if name in self._tools:
             return name
         return self._raw_to_namespaced.get(name)
 
