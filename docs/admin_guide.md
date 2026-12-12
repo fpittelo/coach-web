@@ -151,7 +151,7 @@ systemctl --user status coach-web             # unit state
 systemctl --user restart coach-web            # re-apply the compose up (bounded docker retry)
 systemctl --user stop coach-web               # project-scoped down --remove-orphans
 
-# 3/3 healthy + serving version
+# 2/2 healthy + serving version
 docker compose -p coach-web-prod -f compose.yaml -f compose.prod.yml --env-file .env.prod ps -a
 curl -fsS http://127.0.0.1:8000/healthz
 ```
@@ -190,8 +190,8 @@ Since v0.14.0 a tag is the whole rollout: `coach-web-update.timer` runs `scripts
 | Convergence | the digest of `ghcr.io/fpittelo/coach-web:prod`, and **only when** it equals the digest of the latest GitHub release tag (provenance gate, C1) |
 | No-op cost | one registry digest resolution **plus** one lane health check (`docker compose ps -a`) — no pull, no container restart; a healthy lane is never recreated (#345) |
 | Order of operations | **checkout guard** → provenance → **pull the verified digest** → measure + snapshot the database → atomic `.env.prod` rewrite → recreate → gate. `.env.prod` is only touched once the image is local, so a registry failure leaves it byte-identical. |
-| Gate | 3/3 services healthy ≤ 120 s **and** `/healthz` reporting the release version; otherwise automatic rollback to the previous digest |
-| Lane health | #345: every tick — a no-change tick included — verifies the exact 3/3 set; a missing or unhealthy service triggers **one** bounded self-heal (`up -d --remove-orphans`, project-scoped, lock held, no image pull). See *Lane health & self-heal* below. |
+| Gate | 2/2 services healthy ≤ 120 s **and** `/healthz` reporting the release version; otherwise automatic rollback to the previous digest |
+| Lane health | #345: every tick — a no-change tick included — verifies the exact 2/2 set; a missing or unhealthy service triggers **one** bounded self-heal (`up -d --remove-orphans`, project-scoped, lock held, no image pull). See *Lane health & self-heal* below. |
 | Snapshot | encrypted pre-swap dump (`python -m coach_web.maintenance backup`) in `~/.local/state/coach-web/snapshots/` (mode 600, last 4 kept) |
 | Lock | `/run/user/<uid>/coach-web-prod.lock` (`$XDG_RUNTIME_DIR`, C3). Take it: the update tick, `e2e-preflight.sh prod`, `coach-web.service` start/stop/restart (via `flock -w 900`) and `prod-update.sh --rollback`/`--force`. Contention: the tick **skips** and exits 0 (nothing touched); the preflight **refuses** to start (exit 1); the unit and the operator commands **wait** up to 900 s, then fail. |
 | State | `~/.local/state/coach-web/update-state.json` (mode 600): last run, outcome, consecutive-failure streak, failed-run reason, and the #345 `lane` signal (`healthy`/`recovered`/`degraded`) |
@@ -719,7 +719,7 @@ Amendment 0002 delta notes:
 - **Deployer keeps (end state):** resource-scoped `roles/run.admin` on the coach-web service (Amendment 0002 D2), `roles/serviceusage.serviceUsageConsumer`, self-`roles/iam.serviceAccountUser`, self-`roles/iam.serviceAccountOpenIdTokenCreator` (delta 6 — smoke ID-token minting via the direct IAM Credentials API), repo-scoped `roles/iam.workloadIdentityUser`, project-level `roles/iap.admin` (Amendment 0002 D3 — KEEP, revisit trigger: a second Cloud Run service in the project), service-scoped `roles/iap.httpsResourceAccessor` (deploy-SA smoke identity), and per-secret `roles/secretmanager.viewer` (metadata) instead of payload access.
 - **D1 (actAs bridge) and D3 (`iap.admin` scope) are KEEP decisions** — the actAs-on-runtime grant is structurally required to set `serviceAccountName` via `gcloud run services replace` (https://docs.cloud.google.com/run/docs/configuring/service-accounts); only the `run.admin` scope changes.
 - **Bootstrap-from-zero residual:** `run.services.create` is only grantable at project level — re-creating a **deleted** service (the emergency off-switch above) requires a one-time PO re-grant of `roles/run.admin` at project level (or PO-executed recreation), then re-running the two deltas above.
-- **Workflow consumption:** the deploy lane verifies the end state — the D4 drift guard asserts the serving `serviceAccountName` and the 6-secret per-container `secretKeyRef` wiring post-deploy, and an IAM-surface gate fails the run if the deploy SA holds any project-level `run.admin`-surface permission (`TestIamPermissions` probe — the deploy SA cannot read the project policy itself, since `roles/run.admin` does not include `resourcemanager.projects.getIamPolicy`).
+- **Workflow consumption:** the deploy lane verifies the end state — the D4 drift guard asserts the serving `serviceAccountName` and the 5-secret per-container `secretKeyRef` wiring post-deploy (count amended 6 → 5 by MADR-0027 Amendment 0006 / MADR-0033 C5), and an IAM-surface gate fails the run if the deploy SA holds any project-level `run.admin`-surface permission (`TestIamPermissions` probe — the deploy SA cannot read the project policy itself, since `roles/run.admin` does not include `resourcemanager.projects.getIamPolicy`).
 
 ### Amendment 0002 delta addendum — deploy-lane restoration (#406/#407, @devops-executed 2026-11-21)
 

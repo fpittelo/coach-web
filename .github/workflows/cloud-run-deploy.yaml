@@ -139,7 +139,7 @@ jobs:
   # whole GCP pipeline in this one job is also what preserves the
   # one-approval-per-deploy-run contract (two gated jobs would prompt twice).
   deploy:
-    name: Pre-flight + deploy 3-container pod to Cloud Run
+    name: Pre-flight + deploy 2-container pod to Cloud Run
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # Trigger filter (MADR-0035, #488): `workflow_run` fires for EVERY
@@ -626,9 +626,10 @@ jobs:
           echo "prev_revision=${prev_revision}" >> "$GITHUB_OUTPUT"
           echo "url=${existing_url}" >> "$GITHUB_OUTPUT"
 
-      # Cloud Run v2 3-container pod, shared localhost namespace. The first
-      # container (coach-web) is the ingress container; sidecars are reachable
-      # on localhost only. /data is an in-memory (tmpfs) per-instance scratch
+      # Cloud Run v2 2-container pod (MADR-0033/#443), shared localhost
+      # namespace. The first container (coach-web) is the ingress container;
+      # the sidecar is reachable on localhost only. /data is an in-memory
+      # (tmpfs) per-instance scratch
       # volume (MADR-0021); scaling is min=0 / max=1; the request timeout is
       # raised to the 3600 s maximum so long agent SSE streams are not cut by
       # the 300 s Cloud Run default (bound documented in docs/admin_guide.md).
@@ -1032,7 +1033,7 @@ jobs:
       # runtime SA — required to set serviceAccountName, and harmless ONLY
       # while no principal can mint tokens for that identity: the moment a
       # token-minting grant appears on coach-web-runtime, actAs becomes a
-      # direct read path to all 6 app secrets (#317 C4; the denial path was
+      # direct read path to all 5 app secrets (#317 C4; the denial path was
       # demonstrated live in #317). Assert the runtime-SA policy grants NO
       # token-minting role (roles/iam.serviceAccountTokenCreator /
       # ...AccessTokenCreator / ...OpenIdTokenCreator) to ANY principal.
