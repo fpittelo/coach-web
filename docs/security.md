@@ -154,7 +154,7 @@ Each container receives only the secrets it needs (coach-web: 4 app secrets; coa
 | Secret | Location (ADR-007 local-first) | Never in |
 |:---|:---|:---|
 | `INTERVALS_API_KEY` | coach-mcp sidecar env only (per-lane env file, #112) | coach-web app, browser, logs |
-| `GITHUB_TOKEN` | coach-web env → github-mcp sidecar (per-lane env file; read-only scope dev/qa, read+write prod) | browser, logs |
+| `GITHUB_TOKEN` | coach-web env → github-mcp sidecar (per-lane env file; read-only scope dev/qa, read+write prod) — **RETIRING: MADR-0033 (#441) removes this secret from the runtime surface (6 → 5); Secret Manager object retired post-verification per MADR-0027 Am. 0006** | browser, logs |
 | `OPENROUTER_API_KEY` | coach-web env only (per-lane env file, #112) | browser, logs |
 | `GOOGLE_OIDC_CLIENT_SECRET` | coach-web env only (per-lane env file, #112) | browser, logs, repository |
 | `AUTH_SESSION_SECRET` | coach-web env only (≥32 bytes, **distinct per lane**, #112) | browser, logs, repository |
@@ -322,6 +322,8 @@ graph TD
 ### Boundary B6 — Plan approval & direct calendar writes: repudiation
 
 `POST /api/plan/approve` is state-changing (schedules workouts on Intervals.icu, commits plan Markdown to GitHub). Repudiation is mitigated by a three-way external audit trail:
+
+> **MADR-0033 (proposed, #441 — @cyber-security verdict C1/C2, 2026-12-12):** the GitHub-commit attestation leg below is **retired**. For `POST /api/plan/approve` the post-state trail is **two legs**: (i) the Intervals.icu calendar workout record and (ii) a dedicated structured approval log line (`event=plan_approval`, metadata-only per MADR-0034 C6) mandated as **#442 code (condition C1)** — this flow writes no `plan_drafts` row (that store is the weekly `POST /api/week/approve` flow, unchanged). Accepted residual (n=1): external write-attestation drops from two services to one. Sections of this file that stay stale until #443's as-built rewrite: *Secret & storage scoping*, *Secret Boundaries*, *GitHub Token Scope*, the local-topology diagram, B4, B6 (condition C7); the Secret Boundaries `GITHUB_TOKEN` row flips to RETIRED (with evidence) at C3 step (7).
 
 1. **GitHub commit history** — every approved plan is an attributed commit in `fpittelo/coach`.
 2. **Intervals.icu workout records** — scheduled workouts are queryable in the athlete's calendar.
