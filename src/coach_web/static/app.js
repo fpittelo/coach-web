@@ -302,6 +302,12 @@ const AGENT_ORIENTATION_MAX_CHARS = 1500;
 // posture as the orientation cap — the server remains the boundary.
 const STANDING_PREFERENCES_MAX_CHARS = 1000;
 
+// Starter athlete-habit preset (#439, MADR-0032 C8): the one-click "Load
+// starter habits" template — non-medical schedule/modality habits only
+// (MADR-0026 C1) and well inside the standing-preferences cap. It only
+// fills the form; nothing is persisted until the owner clicks Save.
+const STARTER_STANDING_PREFERENCES = "Mondays and Wednesdays are mandatory rest days; train Tue/Thu/Fri/Sat/Sun. Natural self-selected cadence — avoid high-RPM spin drills. Mix Zwift structured workouts, races, Fondos, and RoboPacers with Kettlebell functional strength.";
+
 // Debrief error vocabulary (#189): the client mirror of the server's fixed
 // encryption-failure enum (coach_web.errors.EncryptionReason). The debrief
 // 503 body is {code, message}; the server-provided message renders ONLY when
@@ -579,6 +585,9 @@ function coachApp() {
     // Confirm gate (AC3): the reset button arms, only the confirm button
     // DELETEs; disarmed on open/close and after a successful reset.
     agentSettingsResetArmed: false,
+    // Starter-habit preset confirm gate (#439): armed when the standing
+    // textarea already holds text, so the preset never clobbers it silently.
+    agentSettingsStarterArmed: false,
     // Conversation memory (#351, MADR-0025): the server-owned transcript.
     // conversationRestoreEnabled mirrors the root data attribute the / route
     // sets for an authenticated session only — false on the static file, so
@@ -887,9 +896,10 @@ function coachApp() {
       this.settingsSignin = false;
       this.loadObjectives();
       // Orientation & agent preferences (#363): the section loads on panel
-      // open too, and the reset confirm gate never survives the modal.
+      // open too, and the confirm gates never survive the modal.
       this.loadAgentSettings();
       this.agentSettingsResetArmed = false;
+      this.agentSettingsStarterArmed = false;
       // Move focus into the dialog (keyboard accessibility): the panel is
       // tabindex="-1" so it is programmatically focusable without entering
       // the tab order.
@@ -909,6 +919,7 @@ function coachApp() {
       }
       this.settingsOpen = false;
       this.agentSettingsResetArmed = false;
+      this.agentSettingsStarterArmed = false;
       // The destructive confirm never outlives the modal (#351 AC3).
       if (this.clearMemoryOpen) {
         this.clearMemoryOpen = false;
@@ -1238,6 +1249,29 @@ function coachApp() {
 
     cancelAgentSettingsReset() {
       this.agentSettingsResetArmed = false;
+    },
+
+    loadStarterHabits() {
+      // Starter preset (#439): ONE action fills the editable fields — the
+      // owner still reviews and clicks Save (never auto-persisted). Existing
+      // non-empty text is never clobbered silently: the action arms the
+      // confirm step instead (same grammar as the reset gate).
+      if (this.agentSettingsForm.standing_preferences.trim() !== "") {
+        this.agentSettingsStarterArmed = true;
+        return;
+      }
+      this.applyStarterHabits();
+    },
+
+    applyStarterHabits() {
+      this.agentSettingsForm.environment_preference = "indoor_first";
+      this.agentSettingsForm.standing_preferences = STARTER_STANDING_PREFERENCES;
+      this.agentSettingsStarterArmed = false;
+      this.settingsMessage = "Starter habits loaded — review and save.";
+    },
+
+    cancelStarterHabits() {
+      this.agentSettingsStarterArmed = false;
     },
 
     resetAgentSettings() {

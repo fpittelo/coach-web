@@ -1320,6 +1320,37 @@
                 Logistical and session-format habits only: session format, weekday/weekend
                 scheduling and trainer habits. Do not include medical conditions or health data.
               </p>
+              <!-- Starter athlete-habit preset (#439, MADR-0032 C8): one-click
+                   fill of the editable fields. Non-destructive — existing text
+                   arms a confirm step instead of being replaced silently — and
+                   nothing is persisted until the owner clicks Save preferences
+                   (the C4 disclosure above governs the transmission). -->
+              <div class="settings-actions">
+                <button
+                  class="button button--ghost"
+                  type="button"
+                  x-show="!agentSettingsStarterArmed"
+                  @click="loadStarterHabits()"
+                >
+                  Load starter habits
+                </button>
+                <button
+                  class="button button--ghost"
+                  type="button"
+                  x-show="agentSettingsStarterArmed"
+                  @click="cancelStarterHabits()"
+                >
+                  Cancel
+                </button>
+                <button
+                  class="button button--ghost"
+                  type="button"
+                  x-show="agentSettingsStarterArmed"
+                  @click="applyStarterHabits()"
+                >
+                  Replace standing preferences
+                </button>
+              </div>
               <p class="settings-note" x-show="agentSettingsDirty">Unsaved changes.</p>
               <div class="settings-actions">
                 <button

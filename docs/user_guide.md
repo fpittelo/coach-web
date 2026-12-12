@@ -111,6 +111,26 @@ turn, update/delete only after a same-turn event lookup, and a prose-only update
 workout DSL (or pass an empty `workout_doc`) so the compiled ERG steps are never erased
 ([MADR-0034](adr/0034-direct-conversational-calendar-writes.md)).
 
+### Built-in methodology vs. editable standing preferences
+
+The **built-in coaching methodology** (the core system prompt) is fixed — it is not editable in
+the UI and always anchors every reply. On top of it, **Standing Preferences** are yours to edit
+in **Settings → Orientation & agent preferences**:
+
+- **Environment preference** — indoor first / outdoor first / mixed, stored as a fixed value the
+  server maps to a directive.
+- **Standing preferences** — short logistical habits (rest days, session format, trainer habits),
+  capped at 1000 characters. Medical conditions and health data do not belong here.
+
+Both are stored locally and sent to OpenRouter on every turn (the disclosure in the modal states
+this). Nothing is persisted until you click **Save preferences**.
+
+**Load starter habits** pre-fills a starter template — Monday and Wednesday rest days, a natural
+self-selected cadence (no high-RPM spin drills), and a mix of Zwift sessions (workouts, races,
+Fondos, RoboPacers) with Kettlebell strength — plus the *indoor first* environment. Review and
+tweak it, then **Save preferences**; if the textarea already contains text, the action asks for
+confirmation before replacing it, so your edits are never clobbered silently.
+
 ---
 
 ## 🔄 Refreshing Data
