@@ -154,7 +154,7 @@ Each container receives only the secrets it needs (coach-web: 4 app secrets; coa
 | Secret | Location (ADR-007 local-first) | Never in |
 |:---|:---|:---|
 | `INTERVALS_API_KEY` | coach-mcp sidecar env only (per-lane env file, #112) | coach-web app, browser, logs |
-| `GITHUB_TOKEN` | coach-web env → github-mcp sidecar (per-lane env file; read-only scope dev/qa, read+write prod) | browser, logs |
+| `GITHUB_TOKEN` | coach-web env → github-mcp sidecar (per-lane env file; read-only scope dev/qa, read+write prod) — **RETIRING: MADR-0033 (#441) removes this secret from the runtime surface (6 → 5); Secret Manager object retired post-verification per MADR-0027 Am. 0006** | browser, logs |
 | `OPENROUTER_API_KEY` | coach-web env only (per-lane env file, #112) | browser, logs |
 | `GOOGLE_OIDC_CLIENT_SECRET` | coach-web env only (per-lane env file, #112) | browser, logs, repository |
 | `AUTH_SESSION_SECRET` | coach-web env only (≥32 bytes, **distinct per lane**, #112) | browser, logs, repository |
@@ -322,6 +322,8 @@ graph TD
 ### Boundary B6 — Plan approval & direct calendar writes: repudiation
 
 `POST /api/plan/approve` is state-changing (schedules workouts on Intervals.icu, commits plan Markdown to GitHub). Repudiation is mitigated by a three-way external audit trail:
+
+> **MADR-0033 (proposed, #441):** the GitHub-commit attestation leg below is **retired** — the trail becomes 3-way *without GitHub*: (i) Intervals.icu calendar workout record, (ii) the durable Fernet-encrypted `plan_drafts` store (MADR-0032), (iii) structured secret-redacted application logs. If the @cyber-security verdict requires a dedicated structured approval log line, it is mandated as #442 code (MADR-0033 Decision 5, condition C1). The as-built B6 rewrite ships with #443.
 
 1. **GitHub commit history** — every approved plan is an attributed commit in `fpittelo/coach`.
 2. **Intervals.icu workout records** — scheduled workouts are queryable in the athlete's calendar.
