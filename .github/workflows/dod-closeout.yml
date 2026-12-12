@@ -1,0 +1,430 @@
+---
+name: DoD Closeout Signal
+
+# Report-only DoD closeout signal (coach-web #482), implementing the
+# `github-scrum-board` skill spec § "Automated Closeout Signal (#481)":
+#
+#   On every squash merge into main (push to main), re-verify the five
+#   machine-derivable DoD facts on the pushed trunk sha and post/update ONE
+#   machine-derived signal line on the natively linked issue:
+#
+#     1. squash merge into main         (single-parent commit + commits/{sha}/pulls)
+#     2. CI checks green                (check runs of the pinned ci.yaml job names)
+#     3. durable `deep-validation`      (commit status green; not-yet-published
+#        commit status green             renders pending within the bounded
+#                                        MADR-0028 window, never failure)
+#     4. formal APPROVE by the genuine  (login `devfpittelo` AND id 327061373,
+#        reviewer identity               parity with harness/probes/
+#                                        verify-github-identities.py, #423)
+#     5. native issue<->PR linkage      (GraphQL closingIssuesReferences;
+#                                        0 or >1 same-repo candidates -> no comment)
+#
+#   Green signal (all five verified) -> one line starting with the check-mark;
+#   any red/pending/unknown fact -> one exception line starting with the
+#   warning sign (verify the outstanding fact(s) manually before any close).
+#
+# Strict report-only contract (home-governance §7 SSOT; config #481 AC10):
+#   - the ONLY state-mutating API calls are the issue-comment POST/PATCH in
+#     upsert_comment() — the workflow never closes issues, never writes
+#     labels/statuses/check runs, and never gates a merge or dispatch;
+#   - the job always exits 0 — the signal is never a merge gate and must not
+#     be added to branch-protection required checks;
+#   - the signal does not close the DoD gate: @scrum-master remains the DoD
+#     authority and the 5 DoD criteria are unchanged.
+#
+# Permissions (#482 DoD4 checklist, config #481 AC2): job-level block with
+# exactly contents: read, pull-requests: read, checks: read, statuses: read,
+# issues: write — nothing else, and NO top-level permissions block. No
+# actions/checkout step exists, so there is no checkout credential to persist;
+# the only credential surface is the built-in github.token (zero secrets.*).
+# No schedule trigger. Replay support: workflow_dispatch re-runs the
+# verification on the main head sha and updates the same comment in place;
+# a dispatch from a non-main ref is skipped at the job level so a replay can
+# never overwrite a valid signal with another ref's exception line (M1, #491).
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: dod-closeout-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  dod-closeout-report:
+    name: DoD closeout signal (report-only)
+    runs-on: ubuntu-latest
+    # M1 (#491 review): a workflow_dispatch runs on whatever ref it was
+    # dispatched from; on a feature branch the associated open PR would
+    # resolve a linked issue and PATCH the existing marker comment with a
+    # non-main sha's exception line, corrupting a valid signal. Run on main
+    # only — push events are already main-only, dispatch replays stay valid.
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+      statuses: read
+      issues: write
+    steps:
+      - name: Verify the 5 DoD facts and upsert the closeout signal comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          APPROVER_LOGIN: devfpittelo
+          APPROVER_ID: "327061373"
+          DV_CONTEXT: deep-validation
+          # Contract-pinned check-run names of the ci.yaml jobs whose green
+          # verdict constitutes the CI fact (the deep-validation workflow's own
+          # check runs and this job's check run are deliberately excluded —
+          # the CI verdict is computed ONLY over the CI workflow's check runs).
+          # A renamed/removed ci.yaml job name degrades the signal to pending
+          # (a missing check is never green) — update this pin together with
+          # ci.yaml.
+          CI_JOB_NAMES: "Test & Lint|Compose Lane Validation|Secret Scanning (gitleaks)|Dependency Vulnerability Scanning (pip-audit)|Container Image Vulnerability Scanning (trivy)"
+          MARKER: "<!-- dod-closeout:signal:v1 -->"
+          # Bounded pending window (MADR-0028): CI on trunk completes within
+          # ~10-15 min (docker builds + trivy) and DV posts its durable status
+          # a few minutes after push; 40 polls x 30 s covers both. A status
+          # still absent at window expiry renders pending (never failure).
+          POLL_INTERVAL: "30"
+          MAX_POLLS: "40"
+        run: |
+          set -uo pipefail
+          cat > "${RUNNER_TEMP}/dod_closeout.py" <<'PYEOF'
+          #!/usr/bin/env python3
+          """DoD closeout signal verifier (report-only) — coach-web #482.
+
+          Tri-state fact vocabulary: green | red | pending | unknown. A missing
+          or not-yet-published signal renders pending/unknown and never green.
+          The ONLY state-mutating calls live in upsert_comment().
+          """
+          import json
+          import os
+          import subprocess
+          import sys
+          import time
+          import traceback
+          from datetime import datetime, timezone
+
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          OWNER, NAME = REPO.split("/", 1)
+          SHA = os.environ["SHA"]
+          RUN_URL = os.environ["RUN_URL"]
+          APPROVER_LOGIN = os.environ["APPROVER_LOGIN"]
+          APPROVER_ID = int(os.environ["APPROVER_ID"])
+          DV_CONTEXT = os.environ["DV_CONTEXT"]
+          CI_NAMES = [n for n in os.environ["CI_JOB_NAMES"].split("|") if n]
+          MARKER = os.environ["MARKER"]
+          POLL_INTERVAL = int(os.environ["POLL_INTERVAL"])
+          MAX_POLLS = int(os.environ["MAX_POLLS"])
+          BOT_LOGIN = "github-actions[bot]"
+          GLYPH = {"green": "✅", "red": "❌", "pending": "⏳"}
+
+
+          def warn(msg: str) -> None:
+              print(f"::warning::{msg}", file=sys.stderr)
+
+
+          def note(msg: str) -> None:
+              print(msg, file=sys.stderr)
+
+
+          def gh(*args: str) -> str:
+              proc = subprocess.run(
+                  ["gh", *args], capture_output=True, text=True, check=False
+              )
+              if proc.returncode != 0:
+                  raise RuntimeError(
+                      f"gh {args[0]} {args[1] if len(args) > 1 else ''}… failed: "
+                      f"{proc.stderr.strip()[:200]}"
+                  )
+              return proc.stdout
+
+
+          def parse_stream(text: str) -> list:
+              """Parse gh --paginate output: concatenated JSON documents."""
+              dec = json.JSONDecoder()
+              pages, idx, n = [], 0, len(text)
+              while idx < n:
+                  while idx < n and text[idx] in " \t\r\n":
+                      idx += 1
+                  if idx >= n:
+                      break
+                  obj, idx = dec.raw_decode(text, idx)
+                  pages.append(obj)
+              return pages
+
+
+          def read_json(*args: str):
+              try:
+                  return json.loads(gh(*args))
+              except (RuntimeError, json.JSONDecodeError) as exc:
+                  warn(f"API read failed ({args[1] if len(args) > 1 else args[0]}): {exc}")
+                  return None
+
+
+          def read_pages(*args: str):
+              try:
+                  return parse_stream(gh(*args))
+              except (RuntimeError, json.JSONDecodeError) as exc:
+                  warn(f"API read failed ({args[1] if len(args) > 1 else args[0]}): {exc}")
+                  return None
+
+
+          def flatten(pages: list, key: str = None) -> list:
+              """Flatten paginated results (bare arrays or {key: [...]} pages)."""
+              items = []
+              for page in pages:
+                  if isinstance(page, list):
+                      items.extend(page)
+                  elif isinstance(page, dict):
+                      items.extend(page.get(key, []) if key else [])
+              return items
+
+
+          # --------------------------------------------------------------------------
+          # Fact 1 — squash merge into main (+ the PR owning the pushed sha)
+          # --------------------------------------------------------------------------
+          def fact_squash():
+              commit = read_json("api", f"repos/{REPO}/commits/{SHA}")
+              n_parents = len(commit.get("parents", [])) if commit else -1
+              pulls = read_json("api", f"repos/{REPO}/commits/{SHA}/pulls")
+              if pulls is None:
+                  return "unknown", "commit/PR read failed", None
+              if not isinstance(pulls, list) or len(pulls) != 1:
+                  return "red", f"associated PRs={len(pulls) if isinstance(pulls, list) else '?'}", None
+              pr = pulls[0]
+              reasons = []
+              if n_parents != 1:
+                  reasons.append(f"parents={n_parents}")
+              if not pr.get("merged_at"):
+                  reasons.append("merged_at absent")
+              base_ref = (pr.get("base") or {}).get("ref")
+              if base_ref != "main":
+                  reasons.append(f"base={base_ref}")
+              if pr.get("merge_commit_sha") != SHA:
+                  reasons.append("merge_commit_sha mismatch")
+              return ("green", "", pr) if not reasons else ("red", ", ".join(reasons), pr)
+
+
+          # --------------------------------------------------------------------------
+          # Fact 2 — CI checks green (only the pinned ci.yaml job check runs)
+          # --------------------------------------------------------------------------
+          def fact_ci():
+              pages = read_pages(
+                  "api", "--paginate", f"repos/{REPO}/commits/{SHA}/check-runs?per_page=100"
+              )
+              if pages is None:
+                  return "unknown", "check-runs read failed"
+              runs = flatten(pages, "check_runs")
+              runs = [r for r in runs if (r.get("app") or {}).get("slug") == "github-actions"]
+              latest = {}
+              for r in runs:
+                  cur = latest.get(r.get("name"))
+                  if cur is None or r.get("id", 0) > cur.get("id", 0):
+                      latest[r.get("name")] = r
+              states, detail = [], []
+              for name in CI_NAMES:
+                  r = latest.get(name)
+                  if r is None:
+                      states.append("pending")
+                      detail.append(f"`{name}`: missing")
+                  elif r.get("status") != "completed":
+                      states.append("pending")
+                      detail.append(f"`{name}`: {r.get('status')}")
+                  elif r.get("conclusion") == "success":
+                      states.append("green")
+                  else:
+                      states.append("red")
+                      detail.append(f"`{name}`: {r.get('conclusion')}")
+              if "red" in states:
+                  overall = "red"
+              elif "pending" in states:
+                  overall = "pending"
+              else:
+                  overall = "green"
+              if overall == "green":
+                  return "green", f"{len(CI_NAMES)}/{len(CI_NAMES)}"
+              return overall, "; ".join(detail)
+
+
+          # --------------------------------------------------------------------------
+          # Fact 3 — durable deep-validation commit status (MADR-0028 window)
+          # --------------------------------------------------------------------------
+          def fact_dv():
+              data = read_json("api", f"repos/{REPO}/commits/{SHA}/status")
+              if data is None:
+                  return "unknown", "status read failed"
+              for st in data.get("statuses", []):
+                  if st.get("context") == DV_CONTEXT:
+                      state = st.get("state")
+                      if state == "success":
+                          return "green", "success"
+                      if state == "pending":
+                          return "pending", "state=pending"
+                      return "red", f"state={state}"
+              return "pending", "not yet published (MADR-0028 window)"
+
+
+          # --------------------------------------------------------------------------
+          # Fact 4 — formal APPROVE by the genuine reviewer identity (#423 parity)
+          # --------------------------------------------------------------------------
+          def fact_approve(pr_author: str):
+              if pr_author == APPROVER_LOGIN:
+                  return "red", "self-approval (author == approver)"
+              pages = read_pages(
+                  "api", "--paginate", f"repos/{REPO}/pulls/{PR_NUMBER}/reviews?per_page=100"
+              )
+              if pages is None:
+                  return "unknown", "reviews read failed"
+              reviews = flatten(pages, "reviews")
+              mine = [
+                  r
+                  for r in reviews
+                  if (r.get("user") or {}).get("login") == APPROVER_LOGIN
+                  and (r.get("user") or {}).get("id") == APPROVER_ID
+              ]
+              if not mine:
+                  return "red", f"no review by {APPROVER_LOGIN} (id {APPROVER_ID})"
+              latest = max(mine, key=lambda r: (r.get("submitted_at") or "", r.get("id", 0)))
+              if latest.get("state") == "APPROVED":
+                  return "green", f"by {APPROVER_LOGIN} (id {APPROVER_ID})"
+              return "red", f"latest={latest.get('state')}"
+
+
+          # --------------------------------------------------------------------------
+          # Fact 5 — native issue<->PR closing linkage (GraphQL)
+          # --------------------------------------------------------------------------
+          GRAPHQL_QUERY = (
+              "query($owner:String!,$name:String!,$pr:Int!){"
+              "repository(owner:$owner,name:$name){pullRequest(number:$pr){"
+              "closingIssuesReferences(first:2){nodes{number repository{name}}}}}}"
+          )
+
+
+          def fact_linkage():
+              data = read_json(
+                  "api", "graphql", "-f", f"query={GRAPHQL_QUERY}",
+                  "-F", f"pr={PR_NUMBER}", "-F", f"owner={OWNER}", "-F", f"name={NAME}",
+              )
+              if not isinstance(data, dict) or "data" not in data:
+                  return "unknown", None
+              nodes = (
+                  data["data"]["repository"]["pullRequest"]["closingIssuesReferences"]["nodes"]
+              )
+              candidates = [
+                  n["number"] for n in nodes if (n.get("repository") or {}).get("name") == NAME
+              ]
+              if len(candidates) == 1:
+                  return "green", candidates[0]
+              return "unknown", None
+
+
+          # --------------------------------------------------------------------------
+          # The ONLY state-mutating calls in this workflow (report-only contract).
+          # --------------------------------------------------------------------------
+          def upsert_comment(issue_number: int, body: str) -> str:
+              pages = read_pages(
+                  "api", "--paginate", f"repos/{REPO}/issues/{issue_number}/comments?per_page=100"
+              )
+              existing = [
+                  c
+                  for c in flatten(pages, "comments")
+                  if (c.get("user") or {}).get("login") == BOT_LOGIN
+                  and MARKER in (c.get("body") or "")
+              ]
+              if existing:
+                  if len(existing) > 1:
+                      warn(
+                          f"issue #{issue_number}: found {len(existing)} signal comments "
+                          "(expected 1) — updating the first"
+                      )
+                  cid = existing[0]["id"]
+                  gh("api", "-X", "PATCH", f"repos/{REPO}/issues/comments/{cid}", "-f", f"body={body}")
+                  return f"updated comment {cid}"
+              gh("api", "-X", "POST", f"repos/{REPO}/issues/{issue_number}/comments", "-f", f"body={body}")
+              return "created comment"
+
+
+          def seg(label: str, state: str, detail: str = "") -> str:
+              out = f"{label}: {GLYPH.get(state, '—')}"
+              return f"{out} ({detail})" if detail else out
+
+
+          def main() -> None:
+              global PR_NUMBER
+              squash_state, squash_detail, pr = fact_squash()
+              if pr is None:
+                  warn(
+                      f"pushed sha {SHA[:12]} is not attributable to a single squash-merged "
+                      f"PR ({squash_detail}) — no linked issue; nothing to report"
+                  )
+                  return
+              PR_NUMBER = pr["number"]
+              pr_author = (pr.get("user") or {}).get("login") or ""
+              approve_state, approve_detail = fact_approve(pr_author)
+              link_state, issue_number = fact_linkage()
+              if link_state != "green":
+                  warn(
+                      f"PR #{PR_NUMBER}: no single same-repo closing-reference issue — "
+                      "no signal comment posted"
+                  )
+                  return
+
+              # Facts 2+3 re-evaluate over the bounded pending window (MADR-0028);
+              # a red fact breaks out immediately, an exhausted window stays pending.
+              ci_state, ci_detail = "pending", ""
+              dv_state, dv_detail = "pending", ""
+              for _ in range(MAX_POLLS):
+                  ci_state, ci_detail = fact_ci()
+                  dv_state, dv_detail = fact_dv()
+                  if "red" in (ci_state, dv_state):
+                      break
+                  if ci_state == "green" and dv_state == "green":
+                      break
+                  time.sleep(POLL_INTERVAL)
+
+              facts = {
+                  "squash-merge": (squash_state, squash_detail),
+                  "CI checks": (ci_state, ci_detail),
+                  "deep-validation": (dv_state, dv_detail),
+                  f"APPROVE by {APPROVER_LOGIN}": (approve_state, approve_detail),
+                  "issue↔PR linkage": (link_state, f"issue #{issue_number}"),
+              }
+              all_green = all(state == "green" for state, _ in facts.values())
+              head = (
+                  "✅ **DoD closeout signal**"
+                  if all_green
+                  else "⚠️ **DoD closeout signal — exception: verify the outstanding fact(s) manually before any close**"
+              )
+              segments = " · ".join(seg(label, state, detail) for label, (state, detail) in facts.items())
+              ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+              body = (
+                  f"{MARKER}\n"
+                  f"{head} — trunk head `{SHA}` · PR #{PR_NUMBER} · issue #{issue_number} — "
+                  f"{segments} — "
+                  f"[verification run]({RUN_URL}) · {ts} — "
+                  "Report-only signal that does not close the DoD gate: @scrum-master remains "
+                  "the DoD authority; failure/pending ⇒ manual verification before any close; "
+                  "a red DV on trunk pauses dispatch (MADR-0028)."
+              )
+              outcome = upsert_comment(issue_number, body)
+              note(
+                  f"closeout signal {outcome} on issue #{issue_number}: "
+                  f"{'green (all 5 facts verified)' if all_green else 'exception (see line)'}"
+              )
+
+
+          try:
+              main()
+          except SystemExit:
+              raise
+          except Exception:
+              traceback.print_exc()
+              warn("unexpected verifier error — report-only workflow exits 0 (no gate impact)")
+          sys.exit(0)
+          PYEOF
+          exec python3 "${RUNNER_TEMP}/dod_closeout.py"
