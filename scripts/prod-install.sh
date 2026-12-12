@@ -148,7 +148,7 @@ verify_block() {
     else
         error "  ${HEALTHZ_URL} did not answer 200 within 60s — inspect: journalctl --user -u ${LANE_SERVICE_NAME}"
     fi
-    log "  compose project state (expect coach-web, coach-mcp, github-mcp healthy):"
+    log "  compose project state (expect coach-web, coach-mcp healthy):"
     dc ps -a 2>&1 || true
     log "  data volume ${DATA_VOLUME} untouched."
 }

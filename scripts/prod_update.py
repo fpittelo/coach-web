@@ -9,7 +9,7 @@ GitHub API or systemd:
 * the step-3 digest comparison against the digest pinned in ``.env.prod``,
 * the C4 ``.env.prod`` rewrite (exactly one image line, mode 600 before and
   after, tempfile + rename in the same directory, previous digest retained),
-* the step-7 gate (3/3 healthy **and** ``/healthz`` on the release version),
+* the step-7 gate (2/2 healthy **and** ``/healthz`` on the release version),
 * the C8 state file (last run, outcome, consecutive-failure streak),
 * the #345 per-tick lane health signal (``lane-health``) and its additive
   ``lane`` field on the state file.
@@ -81,13 +81,13 @@ FERNET_EXPANSION_NUM = 4
 FERNET_EXPANSION_DEN = 3
 """Fernet/base64 expansion: the sealed artifact is ~4/3 of the raw database (C6)."""
 
-EXPECTED_SERVICES = frozenset({"coach-web", "coach-mcp", "github-mcp"})
+EXPECTED_SERVICES = frozenset({"coach-web", "coach-mcp"})
 """The exact prod-lane service set the health gate requires (AC3)."""
 
 OUTCOMES = ("success", "failure", "degraded")
 """The C8 run outcomes.
 
-``degraded`` (#345) is a tick that completed but whose prod lane is **not** 3/3
+``degraded`` (#345) is a tick that completed but whose prod lane is **not** 2/2
 healthy after the bounded self-heal; it is recorded instead of ``success`` so a
 swapped-but-broken lane can never read as healthy.
 """
@@ -422,7 +422,7 @@ def services_healthy(payload: str) -> tuple[bool, str]:
     )
     if unhealthy:
         return False, f"services not healthy: {unhealthy}"
-    return True, "3/3 services healthy (coach-web, coach-mcp, github-mcp)"
+    return True, "2/2 services healthy (coach-web, coach-mcp)"
 
 
 def version_matches(payload: str, tag: str) -> tuple[bool, str]:
@@ -439,7 +439,7 @@ def version_matches(payload: str, tag: str) -> tuple[bool, str]:
 
 
 def health_gate(*, ps_json: str, healthz_json: str, tag: str) -> tuple[bool, str]:
-    """Decide MADR-0024 step 7: 3/3 healthy **and** ``/healthz`` on the release."""
+    """Decide MADR-0024 step 7: 2/2 healthy **and** ``/healthz`` on the release."""
     healthy, health_detail = services_healthy(ps_json)
     if not healthy:
         return False, health_detail
@@ -665,7 +665,7 @@ def _snapshot_check(args: argparse.Namespace) -> int:
 
 
 def _health_gate(args: argparse.Namespace) -> int:
-    """`health-gate`: print PASS/FAIL for 3/3 healthy + release version (AC3)."""
+    """`health-gate`: print PASS/FAIL for 2/2 healthy + release version (AC3)."""
     passed, detail = health_gate(
         ps_json=_read_text(Path(args.ps_json)),
         healthz_json=_read_text(Path(args.healthz_json)),
@@ -676,7 +676,7 @@ def _health_gate(args: argparse.Namespace) -> int:
 
 
 def _lane_health(args: argparse.Namespace) -> int:
-    """`lane-health`: print PASS/FAIL for the exact healthy 3/3 set (#345)."""
+    """`lane-health`: print PASS/FAIL for the exact healthy 2/2 set (#345)."""
     passed, detail = services_healthy(_read_text(Path(args.ps_json)))
     print(f"{'PASS' if passed else 'FAIL'}: {detail}")
     return 0 if passed else 1
@@ -754,13 +754,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Extracted artifact size; switches the verb to the post-copy integrity check.",
     )
 
-    gate = sub.add_parser("health-gate", help="AC3: 3/3 healthy + release version.")
+    gate = sub.add_parser("health-gate", help="AC3: 2/2 healthy + release version.")
     gate.add_argument("--tag", required=True, help="Release tag the lane must report.")
     gate.add_argument("--ps-json", required=True, help="`docker compose ps -a --format json`.")
     gate.add_argument("--healthz-json", required=True, help="/healthz payload.")
 
     lane_health = sub.add_parser(
-        "lane-health", help="AC1/#345: the exact 3/3 healthy set, no release version."
+        "lane-health", help="AC1/#345: the exact 2/2 healthy set, no release version."
     )
     lane_health.add_argument(
         "--ps-json", required=True, help="`docker compose ps -a --format json`."

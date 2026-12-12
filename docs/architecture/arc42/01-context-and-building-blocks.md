@@ -62,13 +62,13 @@ C4Context
 
     System_Boundary(cw_boundary, "Coach Web Ecosystem") {
         System(landing, "Coach Web Public Landing", "Secret-free distroless static surface serving landing page and canonical sign-in CTA (MADR-0031)")
-        System(console, "Coach Web Console Pod", "FastAPI coaching cockpit + MCP sidecars behind IAP and Google OIDC (MADR-0027)")
+        System(console, "Coach Web Console Pod", "FastAPI coaching cockpit + MCP sidecar behind IAP and Google OIDC (MADR-0027)")
     }
 
     System_Ext(google_iap, "Google IAP & OIDC", "Zero-trust edge gate and identity provider enforcing owner email allowlist")
     System_Ext(openrouter, "OpenRouter API", "LLM inference gateway executing tool-assisted coaching turns over HTTPS")
     System_Ext(intervals, "Intervals.icu API", "Authoritative endurance telemetry, wellness, and workout calendar platform")
-    System_Ext(github_api, "GitHub API & GHCR", "Plan repository integration and OCI container registry")
+    System_Ext(ghcr, "GHCR Container Registry", "OCI image registry for coach-web / coach-mcp / landing artifacts")
     SystemDb_Ext(gcs_snap, "GCS Snapshot Bucket (EUROPE-WEST6)", "Dedicated regional bucket storing whole-file Fernet-encrypted SQLite snapshots (MADR-0032)")
 
     Rel(visitor, landing, "Views public overview", "HTTPS GET /")
@@ -77,7 +77,6 @@ C4Context
     Rel(google_iap, console, "Forwards verified requests", "HTTPS + IAP JWT")
     Rel(console, openrouter, "Streams sanitized prompt & tool schemas", "HTTPS REST/SSE")
     Rel(console, intervals, "Reads telemetry & directly edits single calendar events via coach-mcp", "HTTPS REST")
-    Rel(console, github_api, "Commits approved plan Markdown via github-mcp", "HTTPS REST")
     Rel(console, gcs_snap, "Restores on cold boot & publishes debounced Fernet snapshots", "HTTPS GCS JSON API v1")
 ```
 
@@ -88,8 +87,7 @@ C4Context
 | **Visitor → `coach-web-landing`** | HTTPS (`GET` / `HEAD` on `/` and `/static/landing.css`) | Cloud Run `roles/run.invoker = allUsers`, `iap-enabled` absent, zero cookies, zero env vars, constant CTA to canonical console URL ([MADR-0031](../../adr/0031-public-landing-surface-with-iap-unchanged.md)). |
 | **Athlete → `coach-web` (Cloud Run)** | HTTPS + SSE via Google Front End + IAP | Direct-on-service IAP (`roles/run.invoker` held exclusively by IAP service agent) + in-app Google OIDC session cookie (`cw_session`, `HttpOnly`, `Secure`, `SameSite=Lax`, host-only) restricted to `AUTH_WHITELIST_EMAILS` ([MADR-0027](../../adr/0027-cloud-run-production-operating-model.md)). |
 | **Athlete → `coach-web` (Local Lanes)** | HTTP on `127.0.0.1:{8100,8200,8000}` | Host loopback binding is the primary boundary; local `prod` enables Google OIDC as defense-in-depth (pre-MADR ADR-007, [MADR-0024](../../adr/0024-always-on-prod-lane-release-verified-auto-update.md)). |
-| **`coach-web` → `coach-mcp` Sidecar** | MCP over HTTP SSE (`:8000/sse`, pod-local / Compose internal network) | `coach-web` never holds `INTERVALS_API_KEY`; the agent loop enforces `COACH_MCP_ALLOWED_TOOLS` (19 reads + exactly 3 single-event writes, [MADR-0034](../../adr/0034-direct-conversational-calendar-writes.md)). The 3 direct writes are bounded pre-hub by the C1 mutation budget, C2 verified-event gate, C3 self `athlete_id` pin and C4 preservation guard; all other write tools execute only on explicit `POST /api/plan/approve`. |
-| **`coach-web` → `github-mcp` Sidecar** | MCP over HTTP (`:8001/`, pod-local / Compose internal network) | Scoped to `GITHUB_TOKEN` inside `github-mcp` for `POST /api/plan/approve` Markdown commits (scheduled for retirement in Epic `#440`). |
+| **`coach-web` → `coach-mcp` Sidecar** | MCP over HTTP SSE (`:8000/sse`, pod-local / Compose internal network) | `coach-web` never holds `INTERVALS_API_KEY`; the agent loop enforces `COACH_MCP_ALLOWED_TOOLS` (19 reads + exactly 3 single-event writes, [MADR-0034](../../adr/0034-direct-conversational-calendar-writes.md)). The 3 direct writes are bounded pre-hub by the C1 mutation budget, C2 verified-event gate, C3 self `athlete_id` pin and C4 preservation guard; all other write tools execute only on explicit `POST /api/plan/approve`. The former `github-mcp` HTTP sidecar channel is retired (MADR-0033/#443). |
 | **`coach-web` → OpenRouter** | HTTPS (`https://openrouter.ai/api/v1`) + `OPENROUTER_API_KEY` | Transmits the sanitized coaching prompt, server-owned thread window, and MCP tool outputs (reads plus the scoped single-event write results); explicit owner UI disclosure governed by [MADR-0026](../../adr/0026-admin-orientation-and-agent-settings-prompt-precedence-and-sanitizer-contract.md) C4. |
 | **`coach-web` → GCS Snapshot Store** | HTTPS (`https://storage.googleapis.com`, JSON API v1) + metadata OAuth token | Dedicated `coach-web-509209-snapshots` bucket (`EUROPE-WEST6`, UBLA, PAP `enforced`), bucket-scoped `coachWebSnapshotObjectActor` custom role, `ifGenerationMatch` preconditions, whole-file `Fernet` ciphertext ([MADR-0032](../../adr/0032-durable-longitudinal-memory-snapshot-store.md)). |
 
@@ -132,23 +130,19 @@ C4Container
         Container(web_app, "coach-web Application", "Python 3.12, FastAPI, uvicorn, UID 10001", "Serves SPA assets, OIDC auth, coaching REST APIs, prompt-assembly seam, SSE agent loop, and snapshot coordinator")
         ContainerDb(sqlite_db, "Coaching SQLite Store", "SQLite 3 WAL (/data/coach.db)", "Holds C1 lifecycle tables and C2 Fernet-encrypted messages, summaries, and debrief notes")
         Container(coach_mcp, "coach-mcp Sidecar", "Python 3.12, FastMCP SSE :8000", "Wraps Intervals.icu REST API with TTL caching; isolates INTERVALS_API_KEY")
-        Container(github_mcp, "github-mcp Sidecar", "Go, github-mcp-server HTTP :8001", "Executes scoped repository file commits on plan approval; isolates GITHUB_TOKEN")
     }
 
     ContainerDb_Ext(gcs_bucket, "Snapshot Bucket", "GCS EUROPE-WEST6 (coach-web-509209-snapshots)", "Stores single canonical whole-file Fernet snapshot with generation preconditions")
     System_Ext(openrouter, "OpenRouter", "HTTPS API")
     System_Ext(intervals, "Intervals.icu", "HTTPS API")
-    System_Ext(github, "GitHub", "HTTPS API")
 
     Rel(visitor, landing_bin, "GET / and /static/landing.css", "HTTPS")
     Rel(athlete, web_app, "Interacts with SPA, REST & SSE", "HTTPS via IAP / 127.0.0.1")
     Rel(web_app, sqlite_db, "Reads/writes via SQLAlchemy + Alembic", "Local POSIX / tmpfs")
     Rel(web_app, gcs_bucket, "Boot restore & debounced VACUUM INTO upload", "HTTPS JSON API v1")
     Rel(web_app, coach_mcp, "Calls read tools, 3 direct single-event writes & plan-approval event creation", "MCP SSE :8000")
-    Rel(web_app, github_mcp, "Commits approved plan Markdown", "MCP HTTP :8001")
     Rel(web_app, openrouter, "Streams chat completions", "HTTPS")
     Rel(coach_mcp, intervals, "Fetches wellness/workouts & posts events", "HTTPS Basic Auth")
-    Rel(github_mcp, github, "Creates/updates plan files", "HTTPS PAT")
 ```
 
 ### 5.2 Level 2 — `coach-web` Internal Building Blocks
@@ -162,8 +156,8 @@ C4Container
 | `src/coach_web/conversation.py` · `conversation_context.py` · `conversation_api.py` | Per-athlete Fernet-encrypted conversation threads, 20-message sliding window, deterministic rolling summary (`summary_encrypted`), and `build_cross_thread_brief` (recent prior summaries, 90d debrief facts/notes, open actions; 8000-char cap). | `GET /api/conversation`, `POST /api/conversation/{reset,purge}`, `build_cross_thread_brief()` ([MADR-0025](../../adr/0025-conversation-memory-model-retention-and-injection-contract.md), [MADR-0032](../../adr/0032-durable-longitudinal-memory-snapshot-store.md) C7) |
 | `src/coach_web/snapshot.py` | Keyless HTTPS GCS JSON API v1 snapshot client, fail-closed `boot-restore` CLI (staged migration before atomic swap), `0700`/`0600` `VACUUM INTO` Fernet builder, `SnapshotCoordinator` (60 s debounce + `SIGTERM` flush + synchronous purge overwrite). | `python -m coach_web.snapshot boot-restore`, `SnapshotCoordinator.notify_dirty()`, `publish_now()` ([MADR-0032](../../adr/0032-durable-longitudinal-memory-snapshot-store.md) C1–C6) |
 | `src/coach_web/debrief.py` · `objectives.py` · `periodization.py` · `microcycle.py` · `analysis.py` · `briefing.py` · `mirror.py` | Coaching domain stores and prompt digest builders: Fernet-encrypted session debriefs, season objectives, training phases, weekly plan drafts, plan-vs-actual divergence digests, and proactive session greetings. | `/api/debriefs`, `/api/objectives`, `/api/periodization`, `/api/microcycle` ([MADR-0008](../../adr/0008-persistence-data-classification.md), [MADR-0010](../../adr/0010-proactivity-model.md)) |
-| `src/coach_web/plan_approval.py` · `suggestions.py` | Independent execution of approved `PlanProposal` payloads (`intervals_create_event` + GitHub Markdown commit) and server-owned outcome-mapped quick-reply pills on terminal `done` SSE frames. | `approve_plan()`, `SuggestionsPayload` ([MADR-0011](../../adr/0011-quick-reply-suggestions.md)) |
-| `src/coach_web/mcp_hub.py` · `mcp_client.py` | Concurrent MCP client lifecycle managing `coach-mcp` (SSE) and `github-mcp` (HTTP) sessions with graceful degradation when a sidecar is unreachable; bounded local-only `#/$defs` `$ref` resolution gates `response_format` injection (C5). | `MCPClientHub` ([MADR-0034](../../adr/0034-direct-conversational-calendar-writes.md)) |
+| `src/coach_web/plan_approval.py` · `suggestions.py` | Independent execution of approved `PlanProposal` payloads (`intervals_create_event`; the GitHub Markdown-commit leg is retired per MADR-0033/#442) and server-owned outcome-mapped quick-reply pills on terminal `done` SSE frames. | `approve_plan()`, `SuggestionsPayload` ([MADR-0011](../../adr/0011-quick-reply-suggestions.md)) |
+| `src/coach_web/mcp_hub.py` · `mcp_client.py` | Single-server MCP client lifecycle managing the `coach-mcp` (SSE) session; the dispatch predicate is fail-closed (`coach-mcp__*` allowlist + synthetic tools only — any foreign or raw name refused, MADR-0033 C6/#442); bounded local-only `#/$defs` `$ref` resolution gates `response_format` injection (C5). | `MCPClientHub` ([MADR-0034](../../adr/0034-direct-conversational-calendar-writes.md)) |
 | `src/coach_web/db.py` · `alembic/` · `maintenance.py` | SQLite WAL engine factory (`PRAGMA foreign_keys=ON`, `synchronous=NORMAL`), packaged Alembic migrations (`0001`–`0010`), and 90d/365d retention purge CLI/hooks. | `create_sqlite_engine()`, `purge_expired()` |
 | `src/coach_web/static/` | Single-page Alpine.js cockpit (`index.html`, `app.js`, `styles.css`), public landing source (`landing.html`, `landing.css`), self-hosted Inter fonts, and vendored `marked`/`DOMPurify`. | Served at `/` and `/static/*` |
 | `landing/server.go` · `Dockerfile.landing` | Standalone stdlib Go HTTP server embedding build-time CTA-rewritten `landing.html` + `landing.css` into a shell-free distroless container. | `coach-web-landing` Cloud Run service ([MADR-0031](../../adr/0031-public-landing-surface-with-iap-unchanged.md)) |

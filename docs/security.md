@@ -44,7 +44,6 @@ front-end (or a browser with the loopback exception) for OIDC login.
 graph LR
     subgraph "Data Sources"
         INTERVALS["Intervals.icu API<br/>🫀 biometric data"]
-        GITHUB["GitHub API<br/>📋 training plans"]
         GOOGLE["Google OIDC<br/>identity only (email claim)"]
     end
 
@@ -52,9 +51,8 @@ graph LR
         APP["FastAPI App<br/>whitelist middleware (defense-in-depth)"]
     end
 
-    subgraph "MCP Sidecars (coach-net)"
+    subgraph "MCP Sidecar (coach-net)"
         MCP["coach-mcp<br/>holds Intervals.icu API key"]
-        GHMCP["github-mcp<br/>holds GitHub PAT"]
     end
 
     subgraph "Browser (whitelisted owner only)"
@@ -64,9 +62,7 @@ graph LR
     GOOGLE -->|"verified ID token"| APP
     BROWSER -->|"HTTP loopback + session cookie"| APP
     APP -->|"SSE"| MCP
-    APP -->|"streamable HTTP"| GHMCP
     MCP -->|"biometric metrics"| APP
-    GHMCP -->|"plan issues / commits"| APP
     APP -->|"rendered HTML"| BROWSER
 ```
 
@@ -103,7 +99,7 @@ The production deployment on Cloud Run (project `coach-web-509209`, `europe-west
 
 - **`FORWARDED_ALLOW_IPS=*`:** safe under Cloud Run because, per Google's IAP-for-Cloud-Run documentation, once IAP is enabled direct-on-service **IAP routes all traffic bound for the service** (https://docs.cloud.google.com/run/docs/securing/identity-aware-proxy-cloud-run) — the Google Frontend/IAP is the ingress for every request, and the app is not reachable by bypassing it. uvicorn therefore trusts the platform proxy's `X-Forwarded-Proto: https` for correct redirect URIs. The Dockerfile default stays `127.0.0.1,::1` — local lanes unchanged (#112).
 - **`TRUSTED_HOSTS` (deployed):** the app-level host allowlist (DNS-rebinding mitigation, #112) is retained behind IAP as defense-in-depth — a spoofed Host reaching the app is rejected with 400. The deployed value is the **explicit two-host enumeration** `["coach-web-afff35tqxq-oa.a.run.app", "coach-web-853194930683.europe-west6.run.app"]` (both Cloud Run URL forms, rendered by the deploy lane per #407/#409 — superseding the wildcard `["*.run.app"]` observed at the #317 audit; the explicit list additionally denies the multi-form-host confusion class fixed by the #406/#410 canonical-host middleware). Exact paths `/health`, `/healthz` are probe-only exemptions (exact-match, no traversal bypass, #316).
-- **Persistence posture (D3, amended by MADR-0027 Amendment 0004 / MADR-0032 — implemented in #417):** `/data` is a local tmpfs mount (`emptyDir: medium: Memory`) so SQLite WAL never runs over GCS FUSE, and `db.py`/`aiosqlite` WAL semantics are untouched. Durability is provided by the snapshot layer: the container entrypoint runs `python -m coach_web.snapshot boot-restore` **before** `alembic upgrade head` — a confirmed `404` initializes an empty generation-0 store, while a present object is downloaded pinned to its exact generation, authenticated/decrypted with `Fernet(DATA_ENCRYPTION_KEY)` **before SQLite parses any byte**, `PRAGMA integrity_check`-ed, then atomically activated; ANY other outcome (5xx/timeout, 401/403, missing/invalid key, `InvalidToken`, integrity failure, malformed JSON) hard-disables publication and exits non-zero, so an empty database can never boot over the durable copy (C2/C6). Committed writes are checkpointed after a 60 s debounce (`COACH_SNAPSHOT_DEBOUNCE_SECONDS`) and flushed on `SIGTERM`; every upload is a whole-file Fernet token of a WAL-safe `VACUUM INTO` snapshot sent with `ifGenerationMatch`, and a `412` permanently disables the stale instance's uploads rather than overwriting a newer writer. `POST /api/conversation/purge` compacts and synchronously overwrites the live object before answering 200 (redacted 503 otherwise). Bucket topology: dedicated regional `EUROPE-WEST6` bucket `coach-web-509209-snapshots` (`UBLA=enabled`, `PAP=enforced`, HTTPS-only JSON API, object key `snapshots/coach.db.fernet`), Versioning bounded by two noncurrent `Delete` rules (`numNewerVersions=2` AND `daysSinceNoncurrentTime=7`) plus 7-day Soft Delete (≤14-day historical horizon; C1/C5). `COACH_SNAPSHOT_BUCKET` is empty by default, so the local Docker lanes keep their pre-#417 behavior with zero regression (C1–C6). Intervals.icu and GitHub remain the domain SSOTs (#190).
+- **Persistence posture (D3, amended by MADR-0027 Amendment 0004 / MADR-0032 — implemented in #417):** `/data` is a local tmpfs mount (`emptyDir: medium: Memory`) so SQLite WAL never runs over GCS FUSE, and `db.py`/`aiosqlite` WAL semantics are untouched. Durability is provided by the snapshot layer: the container entrypoint runs `python -m coach_web.snapshot boot-restore` **before** `alembic upgrade head` — a confirmed `404` initializes an empty generation-0 store, while a present object is downloaded pinned to its exact generation, authenticated/decrypted with `Fernet(DATA_ENCRYPTION_KEY)` **before SQLite parses any byte**, `PRAGMA integrity_check`-ed, then atomically activated; ANY other outcome (5xx/timeout, 401/403, missing/invalid key, `InvalidToken`, integrity failure, malformed JSON) hard-disables publication and exits non-zero, so an empty database can never boot over the durable copy (C2/C6). Committed writes are checkpointed after a 60 s debounce (`COACH_SNAPSHOT_DEBOUNCE_SECONDS`) and flushed on `SIGTERM`; every upload is a whole-file Fernet token of a WAL-safe `VACUUM INTO` snapshot sent with `ifGenerationMatch`, and a `412` permanently disables the stale instance's uploads rather than overwriting a newer writer. `POST /api/conversation/purge` compacts and synchronously overwrites the live object before answering 200 (redacted 503 otherwise). Bucket topology: dedicated regional `EUROPE-WEST6` bucket `coach-web-509209-snapshots` (`UBLA=enabled`, `PAP=enforced`, HTTPS-only JSON API, object key `snapshots/coach.db.fernet`), Versioning bounded by two noncurrent `Delete` rules (`numNewerVersions=2` AND `daysSinceNoncurrentTime=7`) plus 7-day Soft Delete (≤14-day historical horizon; C1/C5). `COACH_SNAPSHOT_BUCKET` is empty by default, so the local Docker lanes keep their pre-#417 behavior with zero regression (C1–C6). Intervals.icu remains the domain SSOT (#190); durable plan storage is the encrypted snapshot store (MADR-0032) — the former GitHub plan-write path is retired (MADR-0033).
 
 ### Public static landing surface (MADR-0031 C1–C7; #427)
 
@@ -129,10 +125,10 @@ The public entry surface (`coach-web-landing`, `europe-west6`) serves exactly fo
 
 | Principal | Grants | Explicitly absent |
 |:---|:---|:---|
-| `coach-web-runtime` (service identity) | per-secret `secretmanager.secretAccessor` on exactly the 6 secrets; plus (MADR-0032 C4, #417) bucket-scoped custom role `projects/coach-web-509209/roles/coachWebSnapshotObjectActor` = exactly `{storage.objects.create, storage.objects.delete, storage.objects.get}` on the dedicated `EUROPE-WEST6` snapshot bucket | any project-level role — no project-wide accessor, no invoker/IAP/IAM-mutation, no `storage.objects.list`/`restore`; SA-token minting denied to callers |
+| `coach-web-runtime` (service identity) | per-secret `secretmanager.secretAccessor` on exactly the 5 runtime secrets; plus (MADR-0032 C4, #417) bucket-scoped custom role `projects/coach-web-509209/roles/coachWebSnapshotObjectActor` = exactly `{storage.objects.create, storage.objects.delete, storage.objects.get}` on the dedicated `EUROPE-WEST6` snapshot bucket | any project-level role — no project-wide accessor, no invoker/IAP/IAM-mutation, no `storage.objects.list`/`restore`; SA-token minting denied to callers |
 | `coach-web-deployer` (deploy identity) | service-scoped `run.admin`, `iap.admin`, `resourcemanager.viewer`, `serviceusage.serviceUsageConsumer`, runtime-SA `serviceAccountUser` + `serviceAccountViewer`; per-secret `secretmanager.viewer` (metadata only); plus (MADR-0032 C4, #417) project-level custom role `projects/coach-web-509209/roles/coachWebProjectIamViewer` = exactly `{resourcemanager.projects.getIamPolicy}` (the predefined `roles/resourcemanager.projectIamViewer` does not exist in GCP; @architect-ratified replacement) and bucket-scoped custom role `projects/coach-web-509209/roles/coachWebSnapshotBucketReader` = exactly `{storage.buckets.get, storage.buckets.getIamPolicy}` | every secret payload-accessor grant (removed by Amendment 0001) and every GCS object-content permission |
 
-Each container receives only the secrets it needs (coach-web: 4 app secrets; coach-mcp: `INTERVALS_API_KEY`; github-mcp: `GITHUB_TOKEN`) — the app process cannot see the sidecar credentials (live revision env audit, #317). The retired v0.6.0 cloud appendix below is the historical record only; the current topology is this section plus MADR-0027.
+Each of the two containers receives only the secrets it needs (coach-web: 4 app secrets; coach-mcp: `INTERVALS_API_KEY`) — the app process cannot see the sidecar credential (live revision env audit, #317; 2-container pod per MADR-0033/#443). The retired v0.6.0 cloud appendix below is the historical record only; the current topology is this section plus MADR-0027.
 
 ### Durable snapshot store — implemented controls (#417, MADR-0032 C1–C6)
 
@@ -154,7 +150,7 @@ Each container receives only the secrets it needs (coach-web: 4 app secrets; coa
 | Secret | Location (ADR-007 local-first) | Never in |
 |:---|:---|:---|
 | `INTERVALS_API_KEY` | coach-mcp sidecar env only (per-lane env file, #112) | coach-web app, browser, logs |
-| `GITHUB_TOKEN` | coach-web env → github-mcp sidecar (per-lane env file; read-only scope dev/qa, read+write prod) — **RETIRING: MADR-0033 (#441) removes this secret from the runtime surface (6 → 5); Secret Manager object retired post-verification per MADR-0027 Am. 0006** | browser, logs |
+| `GITHUB_TOKEN` | **Unwired from the runtime (MADR-0033, #443):** removed from every compose file, `.env.*.example` template, Cloud Run `service.yaml` and both deploy workflows. **Retirement pending post-deploy steps (C3):** the Secret Manager object, the GitHub PAT and its IAM bindings are retired by the PO runbook (`docs/admin_guide.md` → *GITHUB_TOKEN retirement*) after the first healthy 2-container revision is verified; this row flips to **RETIRED** (with evidence) at C3 step (7) | browser, logs |
 | `OPENROUTER_API_KEY` | coach-web env only (per-lane env file, #112) | browser, logs |
 | `GOOGLE_OIDC_CLIENT_SECRET` | coach-web env only (per-lane env file, #112) | browser, logs, repository |
 | `AUTH_SESSION_SECRET` | coach-web env only (≥32 bytes, **distinct per lane**, #112) | browser, logs, repository |
@@ -163,13 +159,13 @@ Secrets are injected via per-lane, per-service environment files (`chmod 600`, g
 
 ---
 
-## GitHub Token Scope
+## GitHub Token Scope (retired)
 
-The web app uses a GitHub Personal Access Token (`GITHUB_TOKEN`) to fetch training plan issues from, and commit approved plan Markdown to, the `fpittelo/coach` repository (via the github-mcp sidecar).
+The runtime GitHub Personal Access Token (`GITHUB_TOKEN`) served the retired plan-storage coupling — fetching training plan issues from, and committing approved plan Markdown to, `fpittelo/coach` via the github-mcp sidecar. **MADR-0033 retires both the sidecar and the coupling (#442/#443):** durable plan storage is the Fernet-encrypted snapshot store (MADR-0032), and the app no longer holds or reads any GitHub credential.
 
-**Required scope:** `repo:read` (or `public_repo` if the repo is public); plan approval additionally writes to the configured plan branch.
-
-The token is passed via environment variable and **never** exposed to the browser client.
+- **Runtime wiring:** removed everywhere (compose files, `.env.*.example`, Cloud Run `service.yaml`, both deploy workflows) by #443.
+- **Outstanding retirement (C3 steps 3–7, PO runbook):** the Secret Manager object `GITHUB_TOKEN`, the GitHub PAT itself and the per-secret IAM bindings are retired only after the first healthy 2-container Cloud Run revision is verified — see `docs/admin_guide.md` → *GITHUB_TOKEN retirement* (N-1 rollback boundary per MADR-0033 C4).
+- **Out of scope:** GitHub Actions' built-in `secrets.GITHUB_TOKEN` (GHCR login) and the developer `GITHUB_PERSONAL_ACCESS_TOKEN` are different credentials and are not part of this retirement.
 
 ---
 
@@ -256,7 +252,6 @@ graph TD
             subgraph "Lane bridge network (coach-net)"
                 WEB["coach-web :8000<br/>published 127.0.0.1 only"]
                 MCP["coach-mcp :8000<br/>no published ports"]
-                GHMCP["github-mcp :8001<br/>no published ports"]
             end
         end
         ENVFILES["Per-lane env files<br/>chmod 600 · gitignored"]
@@ -265,18 +260,15 @@ graph TD
         GOOGLE["Google OIDC"]
         OPENROUTER["OpenRouter (US routing)"]
         INTERVALS["Intervals.icu"]
-        GITHUB["GitHub API"]
     end
     LOCAL -->|"loopback TCP"| WEB
     SITE -->|"DNS rebinding → 127.0.0.1"| WEB
     BROWSER -->|"http loopback + session cookie"| WEB
     DOCKERD -->|"root-equivalent"| WEB
     WEB -->|"bridge DNS"| MCP
-    WEB -->|"bridge DNS"| GHMCP
     WEB -->|"HTTPS"| GOOGLE
     WEB -->|"HTTPS"| OPENROUTER
     MCP -->|"HTTPS"| INTERVALS
-    GHMCP -->|"HTTPS"| GITHUB
     ENVFILES -->|"env injection"| WEB
 ```
 
@@ -302,13 +294,13 @@ graph TD
 | **Elevation of Privilege** | Membership in the `docker` group (or access to `/var/run/docker.sock`) is root-equivalent: a member can mount the host filesystem into a container | **Accepted local trust assumption**, documented. The workstation is single-user; the owner is the only `docker` group member. Containers run non-root, read-only rootfs, `cap_drop: ALL`, `no-new-privileges`. |
 | **Tampering** | A compromised container escapes to the host | Hardened runtime (non-root, read-only, dropped caps); no privileged containers; no host mounts. |
 
-### Boundary B4 — coach-web → sidecars on the lane bridge network
+### Boundary B4 — coach-web → sidecar on the lane bridge network
 
 | STRIDE | Threat | Mitigation |
 |:---|:---|:---|
-| **Spoofing** | Any container on the lane bridge can reach `github-mcp`/`coach-mcp` by DNS name | Sidecars publish nothing to the host; the lane network is per-project (`<project>_coach-net`), so only containers of the same lane share it. Accepted: any container on the lane net can reach the sidecars. |
-| **Information Disclosure** | A sidecar leaks its secret to another container | Per-service secret scoping: `coach-mcp` holds only `INTERVALS_API_KEY`; `github-mcp` only the GitHub PAT; `coach-web` never receives the Intervals key. |
-| **Denial of Service** | A sidecar crash silently passes the gate | Pre-flight asserts the exact service set via `docker compose ps -a` (exited containers included) and all healthchecks healthy (#113). |
+| **Spoofing** | Any container on the lane bridge can reach `coach-mcp` by DNS name | The sidecar publishes nothing to the host; the lane network is per-project (`<project>_coach-net`), so only containers of the same lane share it. Accepted: any container on the lane net can reach the sidecar. |
+| **Information Disclosure** | The sidecar leaks its secret to another container | Per-service secret scoping: `coach-mcp` holds only `INTERVALS_API_KEY`; `coach-web` never receives it (2-container pod, MADR-0033/#443 — the former github-mcp PAT scoping row is retired with the sidecar). |
+| **Denial of Service** | The sidecar crashes silently passes the gate | Pre-flight asserts the exact two-service set via `docker compose ps -a` (exited containers included) and all healthchecks healthy (#113). |
 
 ### Boundary B5 — Browser → app session
 
@@ -321,19 +313,18 @@ graph TD
 
 ### Boundary B6 — Plan approval & direct calendar writes: repudiation
 
-`POST /api/plan/approve` is state-changing (schedules workouts on Intervals.icu, commits plan Markdown to GitHub). Repudiation is mitigated by a three-way external audit trail:
+`POST /api/plan/approve` is state-changing (schedules workouts on Intervals.icu). Repudiation is mitigated by a two-leg trail:
 
-> **MADR-0033 (proposed, #441 — @cyber-security verdict C1/C2, 2026-12-12):** the GitHub-commit attestation leg below is **retired**. For `POST /api/plan/approve` the post-state trail is **two legs**: (i) the Intervals.icu calendar workout record and (ii) a dedicated structured approval log line (`event=plan_approval`, metadata-only per MADR-0034 C6) mandated as **#442 code (condition C1)** — this flow writes no `plan_drafts` row (that store is the weekly `POST /api/week/approve` flow, unchanged). Accepted residual (n=1): external write-attestation drops from two services to one. Sections of this file that stay stale until #443's as-built rewrite: *Secret & storage scoping*, *Secret Boundaries*, *GitHub Token Scope*, the local-topology diagram, B4, B6 (condition C7); the Secret Boundaries `GITHUB_TOKEN` row flips to RETIRED (with evidence) at C3 step (7).
+> **As-built (MADR-0033, #442/#443 — @cyber-security verdict C1/C2, 2026-12-12):** the GitHub-commit attestation leg is **retired** — the app no longer commits to `fpittelo/coach`, and the 3rd sidecar is gone from the pod. For `POST /api/plan/approve` the post-state trail is **two legs**: (i) the Intervals.icu calendar workout record (externally held, content-bearing) and (ii) the dedicated structured approval log line (`event=plan_approval`, metadata-only per MADR-0034 C6) shipped as #442 code (condition C1) — this flow writes no `plan_drafts` row (that store is the weekly `POST /api/week/approve` flow, unchanged). Accepted residual (n=1): external write-attestation dropped from two services to one.
 
-1. **GitHub commit history** — every approved plan is an attributed commit in `fpittelo/coach`.
-2. **Intervals.icu workout records** — scheduled workouts are queryable in the athlete's calendar.
-3. **Local structured application logs** — container stdout captured by the Docker host; secrets never logged. **Cloud Logging is gone** (retired with the GCP topology, #111); the local log retention policy is documented in the admin guide (bounded Docker log rotation, secret redaction).
+1. **Intervals.icu workout records** — scheduled workouts are queryable in the athlete's calendar (the single external write-attestation leg).
+2. **Local structured application logs** — the `event=plan_approval` line (plan id, correlation id, sanitized `intervals_event_id`, outcome, UTC timestamp, `duration_ms`) plus container stdout captured by the Docker host; secrets never logged. **Cloud Logging is gone** (retired with the GCP topology, #111); the local log retention policy is documented in the admin guide (bounded Docker log rotation, secret redaction).
 
 Because a single whitelisted identity is admitted, any approval is attributable to the owner by construction. **Residual:** an unattended unlocked browser could approve on the owner's behalf — accepted for a single-tenant personal app; session TTL bounded (`AUTH_SESSION_TTL_SECONDS=3600`).
 
 **Direct conversational calendar writes (#466, MADR-0034):** `intervals_create_event` /
-`intervals_update_event` / `intervals_delete_event` produce **no GitHub commit and no
-`plan_approval` record**. Their trail is the server-owned encrypted transcript (MADR-0025 C2), the
+`intervals_update_event` / `intervals_delete_event` produce **no `plan_approval`
+record**. Their trail is the server-owned encrypted transcript (MADR-0025 C2), the
 `coach-mcp` audit entry, and Intervals.icu's own event history. The audit entry currently carries the
 constant `caller="anonymous"` because the sidecar bearer-token auth layer is not wired (risk **R5**,
 routed to #467), so attribution rests on the single whitelisted identity and those three trails — a
@@ -361,7 +352,7 @@ sidecar audit records redacted full arguments including training prose (risk **R
 
 **Status:** implemented and merged in #81 — assistant messages render `DOMPurify.sanitize(marked.parse(text))` via assistant-only `x-html` (user messages stay `x-text`; the plan card stays structured Pydantic→HTML), with `static/vendor/{marked.min.js, DOMPurify.min.js}` vendored and self-hosted. The controls below are the **conditions C1–C7** from the #87 sign-off (the former merge gate) — now **implemented and verified**, pinned by contract tests in `tests/test_static_assets.py` (`TestMarkdownRenderingContract` and the rewritten `test_index_uses_text_interpolation_only`) and `tests/test_security_docs.py` (the C6/C7 records in B10 below).
 
-**Threat sources:** **LLM output** and **MCP tool payloads** (e.g. GitHub issue bodies) that flow through the agent into assistant tokens.
+**Threat sources:** **LLM output** and **MCP tool payloads** (e.g. sidecar tool results) that flow through the agent into assistant tokens.
 
 | STRIDE | Threat | Mitigation |
 |:---|:---|:---|
@@ -386,8 +377,8 @@ retired** — they predate MADR-0025.
 |:---|:---|:---|
 | **Spoofing** | A client forges assistant turns to impersonate the coach | History is not accepted from the wire (MADR-0025); the server decrypts the owner's own stored thread; a forged browser payload cannot inject turns. Residual cross-border processing is assessed in B8. |
 | **Tampering** | Stored or prompt-carried content injects instructions (jailbreak / system-prompt override) | Stored messages and every untrusted prompt block pass `sanitize_untrusted_text` at their boundaries (MADR-0025 C2 / MADR-0026); the system prompt is always first in `_build_messages`; entry/length caps bound the stored window. |
-| **Tampering / Elevation of Privilege** | Indirect prompt injection through **tool results**: event `description` / `workout_doc` or GitHub issue bodies are appended unsanitized as `role="tool"` content and may drive a calendar mutation | Scoped PO exception: exactly **3** single-event writes (`intervals_create_event` / `intervals_update_event` / `intervals_delete_event`) are directly callable (MADR-0034). Deterministic pre-hub guards: `ICU_EVENT_MUTATION_BUDGET = 7` (C1), same-run verified `event_id` for update/delete (C2 — target attribution, not injection mitigation), `athlete_id` pinned to `"0"` (C3), `description`/`workout_doc` preservation guard (C4). Source content must already be inside the owner's own data plane; impact is bounded to the owner's own calendar (risk **R1**, accepted at `n=1`). |
-| **Repudiation** | The owner denies a mutation, or a mutation is unattributable | Three-way trail: the server-owned encrypted transcript (MADR-0025 C2), the `coach-mcp` audit entry (tool / athlete id / arguments / outcome / correlation id — **`caller="anonymous"`**, see R5), and Intervals.icu's own event history. A direct write produces no GitHub commit and no `plan_approval` record, so attribution rests on the single whitelisted identity + those trails (risk **R5**, routed to #467). |
+| **Tampering / Elevation of Privilege** | Indirect prompt injection through **tool results**: event `description` / `workout_doc` content is appended unsanitized as `role="tool"` content and may drive a calendar mutation | Scoped PO exception: exactly **3** single-event writes (`intervals_create_event` / `intervals_update_event` / `intervals_delete_event`) are directly callable (MADR-0034). The dispatch predicate is fail-closed (MADR-0033 C6, #442): only `coach-mcp__*` allowlisted tools and the synthetic proposal tools dispatch — any foreign or raw name is refused. Deterministic pre-hub guards: `ICU_EVENT_MUTATION_BUDGET = 7` (C1), same-run verified `event_id` for update/delete (C2 — target attribution, not injection mitigation), `athlete_id` pinned to `"0"` (C3), `description`/`workout_doc` preservation guard (C4). Source content must already be inside the owner's own data plane; impact is bounded to the owner's own calendar (risk **R1**, accepted at `n=1`). |
+| **Repudiation** | The owner denies a mutation, or a mutation is unattributable | Three-way trail: the server-owned encrypted transcript (MADR-0025 C2), the `coach-mcp` audit entry (tool / athlete id / arguments / outcome / correlation id — **`caller="anonymous"`**, see R5), and Intervals.icu's own event history. A direct write produces no `plan_approval` record, so attribution rests on the single whitelisted identity + those trails (risk **R5**, routed to #467). |
 | **Denial of Service** | Oversized, looping or fan-out tool traffic | Stored-window caps; agent tool-iteration cap (`AGENT_MAX_TOOL_ITERATIONS`); `IcuReadBudget`; `ICU_EVENT_MUTATION_BUDGET = 7` per run. |
 | **Information Disclosure** | Workout prose or tool-result bodies reach logs | `coach-web` logs metadata only: tool name, structurally-safe `event_id`, outcome status, duration/counts — never `name`, `description`, `workout_doc` or payload bodies (C6a). **Two-tier reality:** `coach-mcp`'s stderr audit records redacted full arguments (training prose included; `redact_structure` strips secrets only) — residual **R8**, routed to `fpittelo/coach#127`; no system-wide "zero prose logged" claim is made (C6b). |
 
@@ -436,7 +427,7 @@ Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-eval'; st
 |:---|:---|:---|
 | **Spoofing** | Any local process reaches loopback; DNS rebinding; forged session; replayed OIDC state; forged client history (closed — B10) | Loopback binding primary + OIDC whitelist (prod); `TrustedHostMiddleware` Host allowlist (#118); HS256 session with pinned iss/aud; single-use OIDC state/nonce; history no longer accepted from the wire — server-owned encrypted thread (B10) |
 | **Tampering** | Cookie/API tampering; container escape; cross-origin mutation; untrusted LLM/MCP content → DOM (B9) or → direct calendar writes (B10); tampered backup artifact (B11) | HS256 signature + algorithm pinning; non-root/read-only/`cap_drop: ALL` containers; `SameSite=Lax` + lane-scoped CORS; DOMPurify sanitization of assistant-only `x-html` (B9 — implemented, #81); CSP middleware stamps the minimal policy on every response (#84); C1–C4 pre-hub event-write guards (B10, MADR-0034); Fernet authenticated envelope — tampered backups fail closed at restore (B11) |
-| **Repudiation** | Owner denies an approval or a direct calendar mutation | GitHub commits + Intervals.icu records + server-owned encrypted transcript + local structured logs (secret-redacted); single whitelisted identity; sidecar audit is `caller="anonymous"` until #467 (R5) |
+| **Repudiation** | Owner denies an approval or a direct calendar mutation | Intervals.icu records + the structured `event=plan_approval` log line + server-owned encrypted transcript + local structured logs (secret-redacted); single whitelisted identity; sidecar audit is `caller="anonymous"` until #467 (R5) |
 | **Information Disclosure** | Plaintext env secrets; sidecar secret leakage; biometric data to OpenRouter; backup artifact leaving the host (B11) | `chmod 600` gitignored env files + LUKS; per-service secret scoping; OpenRouter assessment (#112); Fernet-encrypted whole-file backup envelope, key never co-located with backups (B11) |
 | **Denial of Service** | Sidecar crash silently passing the gate; upstream stalls; lost `DATA_ENCRYPTION_KEY` (B11) | Pre-flight exact service-set assertion via `ps -a` (#113); upstream timeouts; agent tool-iteration cap; key escrow (password manager + offline copy) + rehearsed key recovery (B11) |
 | **Elevation of Privilege** | `docker` group = root-equivalent; leaked lane file; path traversal; Alpine directive injection (B9) | Documented accepted local trust assumption; per-service secret scoping; default-deny path normalization; non-root containers; DOMPurify strips `x-` directives + CSP `script-src 'self'` (B9 — implemented, #81/#84) |
@@ -625,8 +616,8 @@ Current acceptances (2026-11-14): 8 unfixed debian 13.7 (trixie) OS packages in 
 | 6 | OpenRouter cross-border assessment | ✅ | Documented in the OpenRouter Cross-Border Assessment (#112) — accepted residual risk for a single self-controller |
 | 7 | Data minimization | ✅ | Pertinent metrics only; no client-side persistence; secrets never logged |
 | 8 | No persistent browser storage of personal data | ✅ | No `localStorage`/`IndexedDB`; identity-only cookies |
-| 9 | Encryption in transit | ✅ | HTTPS/TLS to Google, OpenRouter, Intervals.icu, GitHub; loopback plain HTTP accepted (local, single-user) |
-| 10 | Audit trail | ✅ | GitHub commit history + Intervals.icu records + local structured logs (secret-redacted) |
+| 9 | Encryption in transit | ✅ | HTTPS/TLS to Google, OpenRouter, Intervals.icu; loopback plain HTTP accepted (local, single-user) |
+| 10 | Audit trail | ✅ | Intervals.icu records + the structured `event=plan_approval` log line + local structured logs (secret-redacted); the GitHub-commit leg is retired (MADR-0033, B6) |
 
 ---
 
@@ -658,4 +649,4 @@ Current acceptances (2026-11-14): 8 unfixed debian 13.7 (trixie) OS packages in 
 
 ---
 
-_Last updated: 2026-11-26 (issue #466 — B10 rewritten from the false pre-MADR-0025 "client-owned history / no server-side store / no conversation audit" claims to the server-owned encrypted thread posture plus the scoped 3-tool direct calendar-write exception (MADR-0034 C1–C7, R1–R8); B6 records the direct-write repudiation trail and the `caller="anonymous"` caveat R5; the Local STRIDE summary rows are corrected; C5 hub gate and C6 two-tier logging documented. prior: 2026-11-24 issue #435 — B8 intra-session note flipped to the shipped state: `SessionMetricsLedger` (`#434`) and the slot-5 `session_metrics_block` dispatch wiring with the Turn 2+ baseline short-circuit (`#435`) are **implemented** per MADR-0025 Amendment 0002 (`C-AM2-01`…`C-AM2-04`), Epic #432; residual `R5` (≤30 min un-signalled sync window) accepted. prior: issues #433/#434 — Amendment 0002 ratified + in-process ledger shipped; prior: 2026-11-22 issue #417 — durable encrypted GCS snapshot store **implemented** per accepted MADR-0032 C1–C6 + MADR-0027 Amendment 0004: the fixed C2 restore order (download → Fernet authenticate/decrypt → `PRAGMA integrity_check` → `alembic upgrade head` on the staged file → atomic activation, with publication enabled only after migration), the private `0700`/`0600` `VACUUM INTO` scratch, boot-restore-before-migrations anti-clobber state machine, debounced WAL-safe whole-file Fernet publisher with `ifGenerationMatch`, synchronous owner purge, bounded versioning/Soft Delete, and the fail-closed bucket/IAM deploy gates are recorded with their test anchors; the deploy identity's project-policy read is the @architect-ratified 1-permission `coachWebProjectIamViewer` custom role (`resourcemanager.projects.getIamPolicy`), replacing the nonexistent predefined `roles/resourcemanager.projectIamViewer`, and the bucket IAM allowlist is exactly the two custom-role bindings live-verified on #417. prior: issue #397 — C5 machine-identity note + C6 precision: "IAP routes all traffic" citation, TRUSTED_HOSTS corrected to the deployed two-host enumeration (#407/#409 supersession); prior: 2026-11-21 issue #317 — "Cloud Run Zero-Trust Access & Edge Posture" section added: two-layer IAP + OIDC-whitelist matrix verified live on `coach-web-509209`, secret-scoping audit per MADR-0027 Amendment 0001, retired v0.6.0 appendix pointer refreshed; prior: issue #351 — accepted-risk register re-triaged after the trivy DB refresh: 3 unfixed `libsqlite3-0` CVEs time-boxed to 2027-01-03, the fixable zlib1g pair patched in the image build instead of accepted, pcre2 retired; prior: issue #319 — img-src allowlists `https://*.googleusercontent.com` as the single remote-origin exception, **policy-wide**: sanitized markdown images load from it too, residual narrowed-not-closed and accepted at n=1 — see B9/CSP posture; avatar fetched with `referrerpolicy="no-referrer"`; prior: issue #297 — backup boundary B11 added + nLPD row #3 refreshed for the #296 encrypted backup; prior: issue #148 — CSP stamped outside the whole ASGI stack incl. unhandled-exception 500s, SSE/401 CSP regression pins, B10 C6/C7 recorded IMPLEMENTED; prior: issue #84 — CSP middleware shipped (C2/C5) & B9 refreshed to the implemented #81 state; prior: issue #87 — v0.7 STRIDE addendum: untrusted-content→DOM sanitization (B9), client-owned replayed history (B10), CSP posture; prior: issue #113 local-topology STRIDE rewrite)_
+_Last updated: 2026-12-12 (issue #443 — MADR-0033 as-built rewrite: 2-container pod / 5-secret runtime surface — the Data Flow and local-topology diagrams drop the retired 3rd sidecar, B4/B6 rewritten to the as-built two-leg repudiation trail, the `GITHUB_TOKEN` Secret Boundaries row reads **unwired (#443) / retirement pending post-deploy steps (C3)** and flips to RETIRED with evidence at C3 step 7, GitHub Token Scope rewritten as retired, Secret & storage scoping recount 6 → 5 per MADR-0027 Am. 0006/C5, B10 dispatch predicate fail-closed per #442 C6. prior: 2026-11-26 issue #466 — B10 rewritten from the false pre-MADR-0025 "client-owned history / no server-side store / no conversation audit" claims to the server-owned encrypted thread posture plus the scoped 3-tool direct calendar-write exception (MADR-0034 C1–C7, R1–R8); B6 records the direct-write repudiation trail and the `caller="anonymous"` caveat R5; the Local STRIDE summary rows are corrected; C5 hub gate and C6 two-tier logging documented. prior: 2026-11-24 issue #435 — B8 intra-session note flipped to the shipped state: `SessionMetricsLedger` (`#434`) and the slot-5 `session_metrics_block` dispatch wiring with the Turn 2+ baseline short-circuit (`#435`) are **implemented** per MADR-0025 Amendment 0002 (`C-AM2-01`…`C-AM2-04`), Epic #432; residual `R5` (≤30 min un-signalled sync window) accepted. prior: issues #433/#434 — Amendment 0002 ratified + in-process ledger shipped; prior: 2026-11-22 issue #417 — durable encrypted GCS snapshot store **implemented** per accepted MADR-0032 C1–C6 + MADR-0027 Amendment 0004: the fixed C2 restore order (download → Fernet authenticate/decrypt → `PRAGMA integrity_check` → `alembic upgrade head` on the staged file → atomic activation, with publication enabled only after migration), the private `0700`/`0600` `VACUUM INTO` scratch, boot-restore-before-migrations anti-clobber state machine, debounced WAL-safe whole-file Fernet publisher with `ifGenerationMatch`, synchronous owner purge, bounded versioning/Soft Delete, and the fail-closed bucket/IAM deploy gates are recorded with their test anchors; the deploy identity's project-policy read is the @architect-ratified 1-permission `coachWebProjectIamViewer` custom role (`resourcemanager.projects.getIamPolicy`), replacing the nonexistent predefined `roles/resourcemanager.projectIamViewer`, and the bucket IAM allowlist is exactly the two custom-role bindings live-verified on #417. prior: issue #397 — C5 machine-identity note + C6 precision: "IAP routes all traffic" citation, TRUSTED_HOSTS corrected to the deployed two-host enumeration (#407/#409 supersession); prior: 2026-11-21 issue #317 — "Cloud Run Zero-Trust Access & Edge Posture" section added: two-layer IAP + OIDC-whitelist matrix verified live on `coach-web-509209`, secret-scoping audit per MADR-0027 Amendment 0001, retired v0.6.0 appendix pointer refreshed; prior: issue #351 — accepted-risk register re-triaged after the trivy DB refresh: 3 unfixed `libsqlite3-0` CVEs time-boxed to 2027-01-03, the fixable zlib1g pair patched in the image build instead of accepted, pcre2 retired; prior: issue #319 — img-src allowlists `https://*.googleusercontent.com` as the single remote-origin exception, **policy-wide**: sanitized markdown images load from it too, residual narrowed-not-closed and accepted at n=1 — see B9/CSP posture; avatar fetched with `referrerpolicy="no-referrer"`; prior: issue #297 — backup boundary B11 added + nLPD row #3 refreshed for the #296 encrypted backup; prior: issue #148 — CSP stamped outside the whole ASGI stack incl. unhandled-exception 500s, SSE/401 CSP regression pins, B10 C6/C7 recorded IMPLEMENTED; prior: issue #84 — CSP middleware shipped (C2/C5) & B9 refreshed to the implemented #81 state; prior: issue #87 — v0.7 STRIDE addendum: untrusted-content→DOM sanitization (B9), client-owned replayed history (B10), CSP posture; prior: issue #113 local-topology STRIDE rewrite)_

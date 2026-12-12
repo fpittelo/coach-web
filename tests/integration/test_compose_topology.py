@@ -33,21 +33,13 @@ LANE_CORS_ORIGINS = {
     "qa": "http://localhost:8200",
     "prod": "http://localhost:8000",
 }
-GITHUB_MCP_PIN = "ghcr.io/github/github-mcp-server:v1.12.2"
-GITHUB_MCP_DIGEST = "sha256:508a0857ec762b1ab1cece29193345b501fab1dd9d1228a7b617062954cecac6"
-GITHUB_MCP_DIGEST_PIN = f"{GITHUB_MCP_PIN}@{GITHUB_MCP_DIGEST}"
-GITHUB_MCP_TAG_DEFAULT = f"${{GITHUB_MCP_IMAGE:-{GITHUB_MCP_PIN}}}"
-GITHUB_MCP_DIGEST_DEFAULT = f"${{GITHUB_MCP_IMAGE:-{GITHUB_MCP_DIGEST_PIN}}}"
 COACH_MCP_PIN = "ghcr.io/fpittelo/coach"
 COACH_MCP_DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
-SERVICES = ("coach-web", "coach-mcp", "github-mcp")
+SERVICES = ("coach-web", "coach-mcp")
 CLOUD_RUN_WORKFLOW = ".github/workflows/cloud-run-deploy.yaml"
 DEPLOY_SA_MEMBER = "serviceAccount:coach-web-deployer@coach-web-509209.iam.gserviceaccount.com"
 RUNTIME_SA_MEMBER = "serviceAccount:coach-web-runtime@coach-web-509209.iam.gserviceaccount.com"
 PROJECT_IAM_VIEWER_ROLE = "projects/coach-web-509209/roles/coachWebProjectIamViewer"
-# The proven compose invocation (compose.yaml github-mcp command), which under
-# K8s/Knative semantics must reach the container as `args`, never as `command`.
-GITHUB_MCP_CLOUD_RUN_ARGS = ["http", "--port", "8001", "--listen-host", "0.0.0.0"]
 
 
 def load_yaml(name: str) -> dict[str, Any]:
@@ -146,8 +138,8 @@ def effective_compose(
 class TestBaseComposeTopology:
     """Declarative checks for the shared compose.yaml (AC1/AC4/AC6)."""
 
-    def test_all_three_services_present(self, base_compose: dict[str, Any]) -> None:
-        """The sidecar topology contains coach-web, coach-mcp and github-mcp."""
+    def test_both_services_present(self, base_compose: dict[str, Any]) -> None:
+        """The 2-container topology contains exactly coach-web and coach-mcp (MADR-0033)."""
         services = base_compose.get("services", {})
         assert set(services) == set(SERVICES)
 
@@ -194,25 +186,24 @@ class TestBaseComposeTopology:
             assert "test" in health, f"{service} is missing a healthcheck test"
             assert health.get("interval") is not None
 
-    def test_coach_web_depends_on_healthy_sidecars(self, base_compose: dict[str, Any]) -> None:
-        """coach-web waits for both MCP sidecars to be healthy before starting."""
+    def test_coach_web_depends_on_healthy_sidecar(self, base_compose: dict[str, Any]) -> None:
+        """coach-web waits for the coach-mcp sidecar to be healthy before starting."""
         depends_on = base_compose["services"]["coach-web"].get("depends_on", {})
         assert depends_on.get("coach-mcp", {}).get("condition") == "service_healthy"
-        assert depends_on.get("github-mcp", {}).get("condition") == "service_healthy"
+        assert "github-mcp" not in depends_on
 
     def test_coach_web_service_discovery(self, base_compose: dict[str, Any]) -> None:
-        """coach-web points to sidecars via Docker DNS names."""
+        """coach-web points to the sidecar via its Docker DNS name."""
         env = base_compose["services"]["coach-web"].get("environment", {})
         assert env.get("COACH_MCP_URL") == "http://coach-mcp:8000/sse"
-        assert env.get("GITHUB_MCP_URL") == "http://github-mcp:8001/"
+        assert "GITHUB_MCP_URL" not in env
 
     def test_coach_web_agent_iteration_headroom_default(self, base_compose: dict[str, Any]) -> None:
         """AC1 (#472): compose injects a default of 20 agent tool iterations."""
         env = base_compose["services"]["coach-web"].get("environment", {})
         assert env.get("AGENT_MAX_TOOL_ITERATIONS") == "${AGENT_MAX_TOOL_ITERATIONS:-20}"
-        for service in ("coach-mcp", "github-mcp"):
-            foreign = base_compose["services"][service].get("environment", {})
-            assert "AGENT_MAX_TOOL_ITERATIONS" not in foreign
+        foreign = base_compose["services"]["coach-mcp"].get("environment", {})
+        assert "AGENT_MAX_TOOL_ITERATIONS" not in foreign
 
     def test_coach_mcp_uses_sse_transport(self, base_compose: dict[str, Any]) -> None:
         """coach-mcp is configured for SSE transport on the internal network."""
@@ -221,18 +212,20 @@ class TestBaseComposeTopology:
         assert env.get("MCP_HOST") == "0.0.0.0"
         assert env.get("MCP_PORT") == "8000"
 
-    def test_github_mcp_uses_streamable_http(self, base_compose: dict[str, Any]) -> None:
-        """github-mcp uses the official image's streamable HTTP command on port 8001."""
-        config = base_compose["services"]["github-mcp"]
-        assert config.get("command") == ["http", "--port", "8001", "--listen-host", "0.0.0.0"]
+    def test_no_github_mcp_or_github_token_entries(self, base_compose: dict[str, Any]) -> None:
+        """AC1 (#443): zero github-mcp service or GITHUB_* env entries remain."""
+        assert "github-mcp" not in base_compose.get("services", {})
+        raw = (PROJECT_ROOT / BASE_COMPOSE).read_text(encoding="utf-8")
+        for marker in ("github-mcp", "GITHUB_TOKEN", "GITHUB_REPO", "GITHUB_PLAN_"):
+            assert marker not in raw, marker
 
     def test_coach_web_secret_scoping(self, base_compose: dict[str, Any]) -> None:
-        """coach-web receives only its own secrets, never the sidecars' (AC4)."""
+        """coach-web receives only its own secrets, never the sidecar's (AC4)."""
         env = base_compose["services"]["coach-web"].get("environment", {})
         assert env.get("OPENROUTER_API_KEY") == "${OPENROUTER_API_KEY:-}"
         assert env.get("GOOGLE_OIDC_CLIENT_SECRET") == "${GOOGLE_OIDC_CLIENT_SECRET:-}"
         assert env.get("AUTH_SESSION_SECRET") == "${AUTH_SESSION_SECRET:-}"
-        assert env.get("GITHUB_TOKEN") == "${GITHUB_TOKEN:-}"
+        assert "GITHUB_TOKEN" not in env
         assert "INTERVALS_API_KEY" not in env
 
     def test_coach_web_encryption_key_scoping(self, base_compose: dict[str, Any]) -> None:
@@ -244,19 +237,17 @@ class TestBaseComposeTopology:
         """
         env = base_compose["services"]["coach-web"].get("environment", {})
         assert env.get("DATA_ENCRYPTION_KEY") == "${DATA_ENCRYPTION_KEY:-}"
-        for foreign in ("coach-mcp", "github-mcp"):
-            foreign_env = base_compose["services"][foreign].get("environment", {})
-            assert "DATA_ENCRYPTION_KEY" not in foreign_env
+        foreign_env = base_compose["services"]["coach-mcp"].get("environment", {})
+        assert "DATA_ENCRYPTION_KEY" not in foreign_env
 
     def test_coach_web_security_settings_scoping(self, base_compose: dict[str, Any]) -> None:
         """Cookie/Host settings are scoped to coach-web only (AC5/AC6, #112)."""
         env = base_compose["services"]["coach-web"].get("environment", {})
         assert env.get("AUTH_COOKIE_SECURE") == "${AUTH_COOKIE_SECURE:-true}"
         assert env.get("TRUSTED_HOSTS") == '${TRUSTED_HOSTS:-["localhost", "127.0.0.1"]}'
-        for service in ("coach-mcp", "github-mcp"):
-            foreign = base_compose["services"][service].get("environment", {})
-            assert "AUTH_COOKIE_SECURE" not in foreign
-            assert "TRUSTED_HOSTS" not in foreign
+        foreign = base_compose["services"]["coach-mcp"].get("environment", {})
+        assert "AUTH_COOKIE_SECURE" not in foreign
+        assert "TRUSTED_HOSTS" not in foreign
 
     def test_coach_mcp_secret_scoping(self, base_compose: dict[str, Any]) -> None:
         """coach-mcp receives only INTERVALS_API_KEY, never web-app secrets (AC4)."""
@@ -270,12 +261,6 @@ class TestBaseComposeTopology:
         ):
             assert foreign not in env
 
-    def test_github_mcp_secret_scoping(self, base_compose: dict[str, Any]) -> None:
-        """github-mcp receives only the GitHub PAT and its toolsets (AC4)."""
-        env = base_compose["services"]["github-mcp"].get("environment", {})
-        assert env.get("GITHUB_PERSONAL_ACCESS_TOKEN") == "${GITHUB_TOKEN:-}"
-        assert set(env) == {"GITHUB_PERSONAL_ACCESS_TOKEN", "GITHUB_TOOLSETS"}
-
 
 class TestCloudRunDeployWorkflow:
     """The Cloud Run lane maps the compose sidecar contract to K8s semantics (#316).
@@ -286,7 +271,9 @@ class TestCloudRunDeployWorkflow:
     (issue #316, revision coach-web-00001-qnn: "failed to resolve binary
     path: ... \"http\"") came from translating the compose ``command:`` list
     1:1 into a K8s ``command:`` — Cloud Run exec'd a binary named ``http``.
-    These tests pin the corrected semantics on the workflow source.
+    The remaining pins hold for the 2-container pod (MADR-0033): coach-web is
+    the entrypoint-driven ingress container and coach-mcp overrides neither
+    ``command`` nor ``args``.
     """
 
     @pytest.fixture(scope="class")
@@ -296,29 +283,10 @@ class TestCloudRunDeployWorkflow:
         spec = service["spec"]["template"]["spec"]
         return {container["name"]: container for container in spec["containers"]}
 
-    def test_three_container_pod(self, containers: dict[str, Any]) -> None:
-        """The pod carries exactly the compose topology's three containers."""
+    def test_two_container_pod(self, containers: dict[str, Any]) -> None:
+        """The pod carries exactly the compose topology's two containers (MADR-0033)."""
         assert set(containers) == set(SERVICES)
-
-    def test_github_mcp_passes_the_transport_via_args_not_command(
-        self, containers: dict[str, Any]
-    ) -> None:
-        """github-mcp passes the transport subcommand via ``args:`` (#316).
-
-        The image ENTRYPOINT (/server/github-mcp-server, CMD=stdio) must stay
-        intact; a K8s ``command:`` whose first element is not the entrypoint
-        binary is exactly the failure class that broke the first deploy.
-        """
-        container = containers["github-mcp"]
-        assert "command" not in container
-        assert container["args"] == GITHUB_MCP_CLOUD_RUN_ARGS
-
-    def test_github_mcp_args_match_the_compose_contract(
-        self, containers: dict[str, Any], base_compose: dict[str, Any]
-    ) -> None:
-        """The Cloud Run args mirror the proven compose invocation byte-exact."""
-        compose_command = base_compose["services"]["github-mcp"]["command"]
-        assert containers["github-mcp"]["args"] == compose_command
+        assert "github-mcp" not in containers
 
     def test_coach_mcp_keeps_the_image_entrypoint(
         self, containers: dict[str, Any], base_compose: dict[str, Any]
@@ -404,8 +372,7 @@ class TestLaneOverrides:
         self, effective_compose: dict[str, dict[str, Any]], lane: str
     ) -> None:
         """Sidecars are reachable only inside the lane network (AC1/AC5)."""
-        for service in ("coach-mcp", "github-mcp"):
-            assert "ports" not in effective_compose[lane]["services"][service]
+        assert "ports" not in effective_compose[lane]["services"]["coach-mcp"]
 
     def test_dev_lane_builds_from_source(
         self, effective_compose: dict[str, dict[str, Any]]
@@ -452,32 +419,18 @@ class TestLaneOverrides:
         assert image.endswith("}"), image
         assert COACH_MCP_DIGEST_RE.fullmatch(image[len(prefix) : -1]), image
 
-    @pytest.mark.parametrize(
-        ("lane", "expected"),
-        [
-            ("dev", GITHUB_MCP_TAG_DEFAULT),
-            ("qa", GITHUB_MCP_TAG_DEFAULT),
-            ("prod", GITHUB_MCP_DIGEST_DEFAULT),
-        ],
-    )
-    def test_github_mcp_pinned_version(
-        self, effective_compose: dict[str, dict[str, Any]], lane: str, expected: str
-    ) -> None:
-        """github-mcp is tag-pinned on dev/qa and digest-pinned on prod (AC7)."""
-        image = effective_compose[lane]["services"]["github-mcp"]["image"]
-        assert image == expected
-
-    def test_prod_github_mcp_digest_pinned(
+    def test_github_mcp_pinning_is_fully_retired(
         self, effective_compose: dict[str, dict[str, Any]]
     ) -> None:
-        """The prod lane pins github-mcp by tag AND digest (AC7, #113)."""
-        image = effective_compose["prod"]["services"]["github-mcp"]["image"]
-        assert GITHUB_MCP_DIGEST in image
-        assert image.endswith(GITHUB_MCP_DIGEST + "}")
-
-    def test_github_mcp_digest_is_valid_sha256(self) -> None:
-        """The pinned digest is a well-formed sha256 reference (AC7)."""
-        assert re.fullmatch(r"sha256:[0-9a-f]{64}", GITHUB_MCP_DIGEST)
+        """AC1 (#443): no lane carries a github-mcp service or GITHUB_MCP_IMAGE pin."""
+        for lane in ("dev", "qa", "prod"):
+            assert "github-mcp" not in effective_compose[lane]["services"]
+            text = (PROJECT_ROOT / f".env.{lane}.example").read_text(encoding="utf-8")
+            assert "GITHUB_MCP_IMAGE" not in text
+        for name in (BASE_COMPOSE, *LANE_COMPOSE.values()):
+            raw = (PROJECT_ROOT / name).read_text(encoding="utf-8")
+            assert "GITHUB_MCP_IMAGE" not in raw
+            assert "github-mcp-server" not in raw
 
     @pytest.mark.parametrize(
         ("lane", "auth_enabled"),
@@ -534,13 +487,8 @@ class TestLaneEnvTemplates:
         text = (PROJECT_ROOT / f".env.{lane}.example").read_text(encoding="utf-8")
         assert f"COACH_MCP_IMAGE={COACH_MCP_PIN}@{compose_digest}" in text
 
-    def test_templates_pin_github_mcp_version(self) -> None:
-        """dev/qa templates tag-pin github-mcp; prod digest-pins it (AC7)."""
-        for lane in ("dev", "qa"):
-            text = (PROJECT_ROOT / f".env.{lane}.example").read_text(encoding="utf-8")
-            assert f"GITHUB_MCP_IMAGE={GITHUB_MCP_PIN}" in text
-        prod_text = (PROJECT_ROOT / ".env.prod.example").read_text(encoding="utf-8")
-        assert f"GITHUB_MCP_IMAGE={GITHUB_MCP_DIGEST_PIN}" in prod_text
+    def test_env_templates_reference_no_floating_latest_tag(self) -> None:
+        """No lane env template references a :latest image (AC3)."""
         for lane in ("dev", "qa", "prod"):
             text = (PROJECT_ROOT / f".env.{lane}.example").read_text(encoding="utf-8")
             active = [
@@ -550,10 +498,14 @@ class TestLaneEnvTemplates:
             ]
             assert ":latest" not in "\n".join(active)
 
-    def test_prod_env_template_pins_github_mcp_digest(self) -> None:
-        """The prod template digest-pins the github-mcp sidecar (AC7, #113)."""
-        text = (PROJECT_ROOT / ".env.prod.example").read_text(encoding="utf-8")
-        assert f"GITHUB_MCP_IMAGE={GITHUB_MCP_DIGEST_PIN}" in text
+    @pytest.mark.parametrize("lane", ["dev", "qa", "prod"])
+    def test_lane_env_template_has_no_github_token(self, lane: str) -> None:
+        """AC1 (#443): lane env templates carry zero GITHUB_* entries."""
+        text = (PROJECT_ROOT / f".env.{lane}.example").read_text(encoding="utf-8")
+        active = [
+            line for line in text.splitlines() if line.strip() and not line.strip().startswith("#")
+        ]
+        assert not any("GITHUB_" in line for line in active), "\n".join(active)
 
     def test_prod_env_template_pins_digest(self) -> None:
         """The prod template carries the digest-pinned COACH_WEB_IMAGE (AC1)."""
@@ -690,7 +642,7 @@ class TestE2EPreflightScript:
         assert "not yet published to GHCR" in script
 
     def test_script_asserts_expected_service_set(self, script: str) -> None:
-        """The health gate asserts all three services are present (folded #116 finding)."""
+        """The health gate asserts the exact two-service set (folded #116 finding; MADR-0033)."""
         assert "ps -a" in script
         assert "EXPECTED_SERVICES" in script
         assert "service set mismatch" in script
@@ -1118,9 +1070,8 @@ class TestPersistenceTopology:
         assert "coach-data:/data" in volumes
 
     def test_sidecars_mount_no_volumes(self, base_compose: dict[str, Any]) -> None:
-        """The MCP sidecars stay stateless — no volume mounts."""
-        for service in ("coach-mcp", "github-mcp"):
-            assert "volumes" not in base_compose["services"][service], service
+        """The MCP sidecar stays stateless — no volume mounts."""
+        assert "volumes" not in base_compose["services"]["coach-mcp"]
 
     def test_volume_is_declared_without_pinned_name(self, base_compose: dict[str, Any]) -> None:
         """coach-data is declared top-level; its name derives from the project."""
@@ -1141,9 +1092,8 @@ class TestPersistenceTopology:
 
     def test_sidecars_do_not_receive_coach_db_path(self, base_compose: dict[str, Any]) -> None:
         """The DB path is coach-web's concern only."""
-        for service in ("coach-mcp", "github-mcp"):
-            env = base_compose["services"][service].get("environment", {})
-            assert "COACH_DB_PATH" not in env, service
+        env = base_compose["services"]["coach-mcp"].get("environment", {})
+        assert "COACH_DB_PATH" not in env
 
     @pytest.mark.parametrize("lane", ["dev", "qa", "prod"])
     def test_lane_env_templates_document_the_db_path_default(self, lane: str) -> None:
