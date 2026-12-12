@@ -1,8 +1,8 @@
 # MADR-0033: Retire the github-mcp sidecar — 2-container pod (coach-web + coach-mcp), no GitHub runtime coupling
 
-- **Status:** proposed
+- **Status:** accepted
 - **Date:** 2026-12-12
-- **Deciders:** @architect, @fpittelo (PO, sprint 42 go 2026-12-12); @cyber-security verification required before acceptance (MADR-0008 routing)
+- **Deciders:** @architect, @fpittelo (PO, MADR-0033 acceptance + sprint 42 go 2026-12-12); @cyber-security verdict 2026-12-12 (APPROVE WITH CONDITIONS C1–C8 embedded, Appendix B — comment 7651052319 normative)
 
 ## Context
 
