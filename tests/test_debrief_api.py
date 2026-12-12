@@ -779,7 +779,8 @@ class TestGetPendingDebriefs:
 
         assert response.status_code == 200
         nudge = response.json()["primary_nudge"]
-        assert set(nudge) == {"plan_session_key", "session_title", "planned_tss"}
+        # The ranking signal is server-side only (AC4 wire shape, #476 review).
+        assert set(nudge) == {"plan_session_key", "session_title"}
         assert "Private note." not in response.text
 
     def test_debriefed_sessions_leave_the_pending_list(
@@ -808,7 +809,15 @@ class TestGetPendingDebriefs:
             raise AssertionError("nudge selection must not invoke the LLM or the hub")
 
         _seed_fresh_session(migrated_db, days_ago=1)
-        client = TestClient(create_app())
+        app = create_app()
+        client = TestClient(app)
+        # The app binds its factories onto app.state at construction and the
+        # endpoints resolve them from there (#476 review): patch the STATE
+        # seams the call paths really use, plus the module names for any
+        # direct-call path. A regression that constructs the agent or the hub
+        # inside the nudge endpoint therefore turns this test red.
+        monkeypatch.setattr(app.state, "agent_factory", _explode)
+        monkeypatch.setattr(app.state, "hub_factory", _explode)
         monkeypatch.setattr(coach_web.app, "MCPClientHub", _explode)
         monkeypatch.setattr(coach_web.app, "create_agent", _explode)
 

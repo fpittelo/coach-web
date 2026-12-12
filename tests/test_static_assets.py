@@ -3988,11 +3988,16 @@ class TestDebriefUiContract:
         assert "this.loadPendingDebriefs()" in init
 
     def test_load_pending_debriefs_fetches_the_derivation_endpoint(self) -> None:
-        """The loader GETs /api/debrief/pending and stores the list."""
+        """The loader GETs /api/debrief/pending and stores the bounded nudge."""
         load = _rule_block(self._script(), "loadPendingDebriefs()")
 
         assert 'fetch("/api/debrief/pending"' in load
         assert "this.pendingDebriefs = " in load
+        # #476 AC4 wire pin: the bounded payload's primary_nudge feeds the
+        # banner — a silent revert to the retired `body.pending` array (which
+        # would render ZERO nudges and break AC1) fails here.
+        assert "body.primary_nudge" in load
+        assert "body.pending" not in load
 
     def test_load_pending_debriefs_degrades_to_silence(self) -> None:
         """Failures (401, transport) never surface an error banner (MADR-0010)."""

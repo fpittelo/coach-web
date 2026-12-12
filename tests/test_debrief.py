@@ -857,6 +857,22 @@ class TestSelectDebriefNudgePayload:
         assert payload.primary_nudge is not None
         assert payload.primary_nudge.session_title == "VO2 intervals"
 
+    def test_same_day_numeric_zero_load_outranks_an_unknown_load(self) -> None:
+        """AC3: the rubric is total — a genuine 0 still beats a non-numeric cell.
+
+        ``None`` maps to no rank, never to a numeric ``0``: the sort key makes
+        "unknown load ranks last" literal, independent of input order.
+        """
+        pending = [
+            self._nudge("2026-12-11", "Unscheduled skills", None),
+            self._nudge("2026-12-11", "Recovery spin", 0),
+        ]
+
+        payload = select_debrief_nudge_payload(pending, today=self.TODAY, freshness_hours=72)
+
+        assert payload.primary_nudge is not None
+        assert payload.primary_nudge.session_title == "Recovery spin"
+
     def test_selection_does_not_mutate_the_candidate_list(self) -> None:
         """AC5: the policy is pure — the caller's list keeps its order."""
         pending = [
