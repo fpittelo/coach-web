@@ -693,6 +693,36 @@ class TestBriefingEndpoint:
         assert agent.captured_prompt is not None
         assert "Pending session debriefs" in agent.captured_prompt
 
+    async def test_a_stale_only_pending_does_not_suppress_the_briefing(
+        self,
+        settings: Settings,
+        monkeypatch: pytest.MonkeyPatch,
+        db_session_factory: Any,
+    ) -> None:
+        """Review #485: the AC4 suppression uses the FRESH pending set only.
+
+        The seeded week's past sessions stay debrief-less but are older than
+        the 72h freshness window at the frozen clock, so no debrief greeting
+        can claim the slot (the derived digest is empty) and the briefing must
+        render. Before the shared filter (#478) the unfiltered pending list
+        suppressed the card on a stale backlog.
+        """
+        hub = _FakeHub(_readiness_payload(_sentinel_metrics(tsb=15.0)))
+        client, agent = await self._seeded_client(
+            settings,
+            monkeypatch,
+            db_session_factory,
+            hub,
+            today=date(2026, 10, 21),
+            pending=True,
+        )
+
+        body = _stream(client, briefing=True)
+
+        assert _briefing_event_data(body) is not None
+        assert agent.captured_prompt is not None
+        assert "Pending session debriefs" not in agent.captured_prompt
+
     async def test_repeated_loads_render_the_identical_card_without_db_writes(
         self,
         settings: Settings,

@@ -566,6 +566,7 @@ async def save_debrief(
     athlete_id: int,
     payload: DebriefSaveRequest,
     cipher: Fernet,
+    preserve_notes: bool = False,
 ) -> DebriefRow:
     """Persist one debrief (upsert per athlete + session key) and commit.
 
@@ -574,6 +575,14 @@ async def save_debrief(
     contain it (AC1). A re-submission for the same athlete + session key
     updates the stored RPE and notes (idempotent retries; one debrief per
     session per athlete).
+
+    ``preserve_notes`` is the quick-rate call site's guard (#478 review): the
+    chip path carries NO notes field, so re-rating an already-checked-in
+    session (stale bar, second tab, direct call) must not NULL the athlete's
+    encrypted note. With ``preserve_notes=True`` an update keeps the existing
+    ``notes_encrypted`` ciphertext byte-identical whenever the payload
+    carries no notes; an explicit note still overwrites (the full check-in
+    contract is unchanged).
     """
     result = await session.execute(
         select(DebriefRow).where(
@@ -602,7 +611,8 @@ async def save_debrief(
         session.add(row)
     else:
         row.rpe = rpe_token
-        row.notes_encrypted = notes_ciphertext
+        if not (preserve_notes and payload.notes is None):
+            row.notes_encrypted = notes_ciphertext
         row.updated_at = now
     await session.commit()
     return row
@@ -957,9 +967,17 @@ async def find_prescribed_zone(
     later correction), so the day rows of the approved drafts are scanned
     directly. A session absent from every approved draft yields ``None`` —
     the rubric's documented fail-safe.
+
+    The LATEST approved draft wins (``id`` descending, returning on the first
+    match): the pending derivation and the stream digest key candidates by
+    date with later rows overwriting earlier ones, so a mid-week re-approval
+    must not leave the bar showing the new title while the verdict still
+    reflects the superseded prescription (#478 review).
     """
     result = await session.execute(
-        select(PlanDraftRow).where(PlanDraftRow.status == "approved").order_by(PlanDraftRow.id)
+        select(PlanDraftRow)
+        .where(PlanDraftRow.status == "approved")
+        .order_by(PlanDraftRow.id.desc())
     )
     for row in result.scalars().all():
         for item in parse_plan_day_rows(row.content):

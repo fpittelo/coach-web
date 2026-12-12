@@ -4030,6 +4030,11 @@ class TestDebriefUiContract:
         assert "quickRateRemaining > 0" in block
         assert "' older'" in block
         assert '@click="skipAllNudges()"' in block
+        # Review #485: the bulk action dismisses the WHOLE pending set —
+        # including the nudge on screen and the stale backlog — so the label
+        # must say so (an honest affordance, never "older" only).
+        assert 'aria-label="Dismiss all pending debrief reminders (including this one)"' in block
+        assert "including this one" in block
         assert 'aria-label="Dismiss quick-rate reminder"' in block
         assert "dismissPendingDebrief(quickRateNudge.plan_session_key)" in block
 
@@ -4085,6 +4090,30 @@ class TestDebriefUiContract:
         assert "quickRateDiscuss" in block
         assert '@click="discussWithCoach()"' in block
 
+    def test_quick_rate_discuss_affordance_is_dismissible(self) -> None:
+        """Review #485: the affordance never sticks — dismiss or send clears it."""
+        block = self._bar_block()
+        dismiss = _rule_block(self._script(), "dismissQuickRateDiscuss()")
+        send = _rule_block(self._script(), "send()")
+
+        assert '@click="dismissQuickRateDiscuss()"' in block
+        assert 'aria-label="Dismiss discuss suggestion"' in block
+        assert "this.quickRateDiscuss = false" in dismiss
+        assert "this.quickRateDiscuss = false" in send
+
+    def test_quick_rate_failure_surfaces_a_minimal_inline_error(self) -> None:
+        """Review #485: a failed save is visible inline — never a silent no-op."""
+        script = self._script()
+        rate = _rule_block(script, "quickRate(rating)")
+        html = self._html()
+
+        assert 'class="quick-rate-error"' in html
+        assert 'x-text="quickRateError"' in html
+        assert "this.quickRateError = " in rate
+        assert 'this.quickRateError = ""' in _rule_block(script, "applyDebriefNudge(body)")
+        # Still passive: the global error banner is never used for this.
+        assert "this.errorBanner" not in rate
+
     def test_quick_rate_skipped_posts_the_single_dismissal(self) -> None:
         """Skipped reuses the S2 dismissal endpoint and advances the bar."""
         skip = _rule_block(self._script(), "skipQuickRate()")
@@ -4117,6 +4146,11 @@ class TestDebriefUiContract:
         assert "!composerFocused" in block
         assert "!quickRateSuppressed" in block
         assert "this.quickRateSuppressed = true" in _rule_block(script, "send()")
+        # Review #485: the disabled-while-streaming textarea can skip blur —
+        # the flag is recomputed from the DOM whenever a payload arrives.
+        assert "document.activeElement === composer" in _rule_block(
+            script, "applyDebriefNudge(body)"
+        )
 
     def test_quick_rate_state_is_declared_once(self) -> None:
         """The bar's state slices are declared once each in the Alpine state."""
@@ -4124,6 +4158,7 @@ class TestDebriefUiContract:
 
         assert script.count("quickRateNudge: null") == 1
         assert script.count("quickRateRemaining: 0") == 1
+        assert script.count('quickRateError: ""') == 1
         assert script.count("composerFocused: false") == 1
 
     def test_quick_rate_bar_keeps_exactly_one_x_html(self) -> None:

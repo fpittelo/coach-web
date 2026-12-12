@@ -523,6 +523,7 @@ function coachApp() {
       { rating: "wrecked", label: "Wrecked" },
     ],
     quickRating: null,
+    quickRateError: "",
     quickRateDiscuss: false,
     quickRateDiscussKey: "",
     quickRateDiscussTitle: "",
@@ -1340,6 +1341,10 @@ function coachApp() {
       // nudge payload (init / dismissal refetch / quick-rate response)
       // re-arms it via applyDebriefNudge().
       this.quickRateSuppressed = true;
+      // A sent message also retires the anomaly affordance (review #485): it
+      // was offered for the session being left behind, and the athlete is now
+      // driving the conversation explicitly.
+      this.quickRateDiscuss = false;
       // Receipt stamp (#279 AC2): client clock at push time — in-memory
       // only, stripped from the history replay (never transmitted).
       this.messages.push(stampReceipt({ role: "user", content: message }));
@@ -1929,6 +1934,7 @@ function coachApp() {
       // Quick-rate slices (#478): the bar's nudge survives a reset, the
       // in-flight chip guard and the anomaly affordance do not.
       this.quickRating = null;
+      this.quickRateError = "";
       this.quickRateDiscuss = false;
       this.quickRateDiscussKey = "";
       this.quickRateDiscussTitle = "";
@@ -2544,7 +2550,13 @@ function coachApp() {
       this.quickRateNudge = body && body.primary_nudge ? body.primary_nudge : null;
       this.quickRateRemaining = body && body.remaining_count ? body.remaining_count : 0;
       this.quickRating = null;
+      this.quickRateError = "";
       this.quickRateSuppressed = false;
+      // The textarea is DISABLED while streaming, which can skip the blur
+      // event (review #485): recompute the focus flag from the DOM whenever
+      // a payload arrives, so the bar can never be hidden by a stale true.
+      const composer = this.$refs.composer;
+      this.composerFocused = !!(composer && document.activeElement === composer);
     },
 
     relativeDayLabel(key) {
@@ -2594,6 +2606,7 @@ function coachApp() {
         .then(async (response) => {
           if (!response.ok) {
             this.quickRating = null;
+            this.quickRateError = "Could not save the rating. Try again.";
             return;
           }
           const body = await response.json();
@@ -2608,7 +2621,16 @@ function coachApp() {
         })
         .catch(() => {
           this.quickRating = null;
+          this.quickRateError = "Could not save the rating. Try again.";
         });
+    },
+
+    dismissQuickRateDiscuss() {
+      // Review #485: the anomaly affordance is dismissible — clearing it
+      // persists nothing and never starts a turn.
+      this.quickRateDiscuss = false;
+      this.quickRateDiscussKey = "";
+      this.quickRateDiscussTitle = "";
     },
 
     discussWithCoach() {

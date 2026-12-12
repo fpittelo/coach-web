@@ -1990,6 +1990,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         rpe=rpe,
                     ),
                     cipher=cipher,
+                    # The chip path carries no notes: never NULL an existing
+                    # full check-in's encrypted note on a re-rating (#478 review).
+                    preserve_notes=True,
                 )
                 prescribed_zone = await find_prescribed_zone(
                     session, plan_session_key=payload.plan_session_key

@@ -222,6 +222,22 @@ def _debrief_rows(db_path: Path) -> list[tuple[int, str, str]]:
         ]
 
 
+def _debrief_notes_tokens(db_path: Path) -> list[tuple[str, str | None]]:
+    """Return ``(plan_session_key, raw notes_encrypted)`` for every row.
+
+    The notes column stores the Fernet token (#189/#243); Fernet is
+    non-deterministic, so a byte-identical token across two writes is the
+    strongest proof that a later write never touched the athlete's notes.
+    """
+    with sqlite3.connect(db_path) as conn:
+        return [
+            (str(row[0]), None if row[1] is None else str(row[1]))
+            for row in conn.execute(
+                "SELECT plan_session_key, notes_encrypted FROM debriefs ORDER BY id"
+            ).fetchall()
+        ]
+
+
 def _stored_rpes(db_path: Path) -> list[int]:
     """Decrypt every stored RPE token with the module cipher (#243 AC2)."""
     return [
@@ -1115,8 +1131,13 @@ class TestQuickRateEndpoint:
         assert _debrief_count(migrated_db) == 1
 
     def test_quick_rate_updates_the_week_adherence(self, migrated_db: Path) -> None:
-        """The quick rating is a debrief: the ISO-week metric recomputes (C3)."""
-        _seed_fresh_session(migrated_db, days_ago=1, focus="Z4")
+        """The quick rating is a debrief: the ISO-week metric recomputes (C3).
+
+        The exact counts are asserted (the two seeded slots may straddle an
+        ISO week boundary — the expectation is derived from the rated key's
+        own week, so the pin is deterministic on every run date).
+        """
+        other = _seed_fresh_session(migrated_db, days_ago=1, focus="Z4")
         key = _seed_fresh_session(migrated_db, days_ago=2, session_title="Easy spin")
         client = TestClient(create_app())
 
@@ -1124,10 +1145,103 @@ class TestQuickRateEndpoint:
             "/api/debrief/quick-rate", json={"plan_session_key": key, "rating": "easy"}
         )
 
+        rated_week = iso_week_key(date.fromisoformat(key))
+        planned = sum(
+            1
+            for session_key in (key, other)
+            if iso_week_key(date.fromisoformat(session_key)) == rated_week
+        )
         assert response.status_code == 201
-        metric = response.json()["week_adherence"]
-        assert metric["week_key"] == iso_week_key(date.fromisoformat(key))
-        assert metric["completed_count"] >= 1
+        assert response.json()["week_adherence"] == {
+            "week_key": rated_week,
+            "planned_count": planned,
+            "completed_count": 1,
+            "adherence_pct": round(1 / planned * 100, 1),
+        }
+
+    def test_quick_rate_preserves_an_existing_check_ins_encrypted_notes(
+        self, migrated_db: Path, encryption_key
+    ) -> None:
+        """Review #485: a quick rating must never destroy an existing note.
+
+        The quick path carries no notes field, so re-rating a session that
+        already has a FULL check-in (stale bar, second tab, direct call) must
+        leave the stored ciphertext byte-identical while updating the RPE.
+        """
+        key = _seed_fresh_session(migrated_db, days_ago=1, focus="Z4")
+        client = TestClient(create_app())
+        saved = client.post(
+            "/api/debrief",
+            json={"plan_session_key": key, "rpe": 6, "notes": "Private note."},
+        )
+        assert saved.status_code == 201
+        before = _debrief_notes_tokens(migrated_db)
+        assert before[0][1] is not None
+        assert TEST_CIPHER.decrypt(before[0][1].encode("ascii")) == b"Private note."
+
+        response = client.post(
+            "/api/debrief/quick-rate", json={"plan_session_key": key, "rating": "tough"}
+        )
+
+        assert response.status_code == 201
+        assert response.json()["rpe"] == 8
+        # The note survives untouched (identical Fernet token, not re-encrypted).
+        assert _debrief_notes_tokens(migrated_db) == before
+        assert _stored_rpes(migrated_db) == [8]
+
+    def test_quick_rate_reads_the_latest_approved_draft_prescription(
+        self, migrated_db: Path
+    ) -> None:
+        """Review #485: a re-approved draft supersedes the earlier prescription.
+
+        The pending derivation and the coach digest key candidates on the
+        LATEST approved draft (later rows overwrite earlier ones); the anomaly
+        rubric must read the same row, otherwise the bar shows the new title
+        while the verdict still reflects the superseded focus.
+        """
+        day_date = date.today() - timedelta(days=1)
+        superseded = _week_draft(
+            week_id=iso_week_key(day_date),
+            days=[
+                _day(
+                    day_of_week=_DAY_NAMES[day_date.weekday()],
+                    date=day_date.isoformat(),
+                    session_title="Endurance ride",
+                    focus="Endurance Z2",
+                    planned_tss=40,
+                )
+            ],
+            total_tss=40,
+            hard_days=0,
+            easy_days=1,
+        )
+        latest = _week_draft(
+            week_id=iso_week_key(day_date),
+            days=[
+                _day(
+                    day_of_week=_DAY_NAMES[day_date.weekday()],
+                    date=day_date.isoformat(),
+                    session_title="Threshold 3x12",
+                    focus="Z4",
+                    planned_tss=95,
+                )
+            ],
+            total_tss=95,
+            hard_days=1,
+            easy_days=0,
+        )
+        _seed_approved_draft(migrated_db, superseded)
+        _seed_approved_draft(migrated_db, latest)
+        client = TestClient(create_app())
+
+        response = client.post(
+            "/api/debrief/quick-rate",
+            json={"plan_session_key": day_date.isoformat(), "rating": "wrecked"},
+        )
+
+        assert response.status_code == 201
+        # The latest draft prescribes Z4: a hard session rated hard is expected.
+        assert response.json()["discuss_with_coach"] is False
 
 
 class TestDebriefNudgeDismissal:

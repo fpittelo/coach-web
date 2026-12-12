@@ -813,6 +813,31 @@ body {
   font-size: 0.85rem;
 }
 
+.quick-rate-discuss-dismiss {
+  border: none;
+  background: none;
+  color: var(--muted);
+  padding: var(--space-1) var(--space-2);
+  cursor: pointer;
+  border-radius: var(--radius);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.quick-rate-discuss-dismiss:hover {
+  color: var(--ink);
+}
+
+/* Inline failure note (#478 review): visible, value-free, non-blocking —
+   never the global error banner and never a silent no-op. */
+
+.quick-rate-error {
+  margin: var(--space-2) 0 0;
+  color: var(--error);
+  font-size: 0.8rem;
+}
+
 /* Session check-in card (issue 189): RPE stepper per the issue 165 a11y spec — two
    real buttons (44px min touch targets) around an aria-live value, no
    range input, no drag. */
