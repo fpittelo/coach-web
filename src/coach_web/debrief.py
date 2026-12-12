@@ -20,8 +20,11 @@ Proactivity posture (MADR-0010): the pending derivation is a pure function of
 (strictly past) non-rest day slots of approved drafts without a debrief row
 for THIS athlete. The coach digest injects the pending list (metadata only:
 date + title) into the system prompt so the coach opens the debrief flow with
-the ``request_rpe`` tool; the pending-debrief banner renders from the same
-derivation via ``GET /api/debrief/pending``.
+the ``request_rpe`` tool; the inline composer nudge renders from the same
+derivation through the BOUNDED selection policy of #476
+(:func:`select_debrief_nudge_payload`): at most one fresh, highest-priority
+nudge plus a remainder count — never an unbounded banner array, and never an
+LLM call.
 
 Per-athlete isolation (#189 AC4): every query is scoped by ``athlete_id`` —
 derived from the authenticated session email (auth-enabled lanes) or the
@@ -196,20 +199,44 @@ class DebriefMirrorOutcome(BaseModel):
 class PendingDebrief(BaseModel):
     """One completed planned session awaiting this athlete's debrief (#189 AC3).
 
-    Metadata only (MADR-0010 privacy posture): date and title — never
-    telemetry, never another athlete's debrief content.
+    Metadata only (MADR-0010 privacy posture): date, title and the PLANNED
+    load of the draft slot — never telemetry, never another athlete's debrief
+    content, never notes or RPE. The planned load (``planned_tss``) is the
+    same C3 workout metadata the briefing card already exposes; it is the
+    same-day priority signal of the nudge ordering rubric (#476 AC3).
     """
 
     plan_session_key: str = Field(..., description="The session's ISO date (YYYY-MM-DD)")
     session_title: str = Field(..., description="Planned session title from the draft")
+    planned_tss: float | None = Field(
+        default=None,
+        exclude=True,
+        description=(
+            "Planned session load (TSS) from the draft's day row — the "
+            "server-side same-day priority signal of the nudge rubric; None "
+            "when the cell is not numeric. Excluded from the wire: the "
+            "bounded nudge payload stays metadata-minimal (#476 AC4)."
+        ),
+    )
 
 
 class PendingDebriefResponse(BaseModel):
-    """Response payload for ``GET /api/debrief/pending`` (#189 AC3)."""
+    """Response payload for ``GET /api/debrief/pending`` (#189 AC3, #476 AC4).
 
-    pending: list[PendingDebrief] = Field(
-        default_factory=list,
-        description="Completed plan sessions without a debrief row, oldest first",
+    A BOUNDED structure: at most one ``primary_nudge`` plus the count of the
+    further eligible sessions. The former unbounded ``pending`` banner array
+    is gone (#476) — the composer can never render a stack of reminder cards
+    from this payload.
+    """
+
+    primary_nudge: PendingDebrief | None = Field(
+        default=None,
+        description="The single inline nudge, or None when nothing is fresh.",
+    )
+    remaining_count: int = Field(
+        default=0,
+        ge=0,
+        description="Eligible unrated sessions beyond the primary nudge.",
     )
 
 
@@ -416,6 +443,19 @@ async def save_debrief(
     return row
 
 
+def _parse_load_cell(cell: str) -> float | None:
+    """Parse the day row's TSS cell, degrading to ``None`` when not numeric.
+
+    The cell is rendered by :func:`coach_web.microcycle.build_week_markdown`
+    as the planned TSS; a non-numeric placeholder must not fabricate a value
+    — such a session simply ranks last on its own day (#476 AC3 rubric).
+    """
+    try:
+        return float(cell.strip())
+    except ValueError:
+        return None
+
+
 def parse_plan_day_rows(content: str) -> list[PendingDebrief]:
     """Extract the non-rest day slots from an approved draft's markdown (#189 AC3).
 
@@ -441,7 +481,11 @@ def parse_plan_day_rows(content: str) -> list[PendingDebrief]:
         except ValueError:
             continue
         sessions.append(
-            PendingDebrief(plan_session_key=day_date, session_title=match.group("title"))
+            PendingDebrief(
+                plan_session_key=day_date,
+                session_title=match.group("title"),
+                planned_tss=_parse_load_cell(match.group("load")),
+            )
         )
     return sessions
 
@@ -478,6 +522,82 @@ async def list_pending_debriefs(
     pending = [candidate for candidate in completed if candidate.plan_session_key not in done_keys]
     pending.sort(key=lambda item: item.plan_session_key)
     return pending
+
+
+# ---------------------------------------------------------------------------
+# Inline composer nudge policy (#476, epic #474 S1) — budget, TTL, ordering
+# ---------------------------------------------------------------------------
+
+NUDGE_BUDGET = 1
+"""Inline composer nudge budget (#476 AC1) — at most one nudge per payload."""
+
+
+def _session_age_hours(plan_session_key: str, today: date) -> float:
+    """Age of a planned session in hours, anchored at its own midnight (#476 AC2).
+
+    Plan-session keys are calendar dates, so the freshness window's
+    granularity is a whole day: a session dated ``D`` is
+    ``(today - D).days * 24`` hours old at *today's* midnight. No wall-clock
+    time is ever invented for a date-only key (a D-3 session can therefore be
+    up to ~95h old in real time and still be eligible at the 72h default).
+    """
+    return (today - date.fromisoformat(plan_session_key)).days * 24.0
+
+
+def select_debrief_nudge_payload(
+    pending: Sequence[PendingDebrief],
+    *,
+    today: date,
+    freshness_hours: float,
+) -> PendingDebriefResponse:
+    """Select the single inline debrief nudge from the pending candidates (#476).
+
+    A PURE function of (candidates, today, the freshness window): no LLM
+    invocation, no I/O and no clock read (AC5) — the endpoint owns those.
+    It never mutates ``pending``.
+
+    Policy — the ordering rubric (AC1–AC4):
+
+    1. **Freshness (AC2).** Age is measured from the session date's midnight
+       to *today's* midnight (whole days, so a date-only key is never given an
+       invented wall-clock time). A candidate is eligible while
+       ``age <= freshness_hours``; at the 72h default the strictly-past
+       pending set therefore keeps yesterday, D-2 and D-3 and excludes D-4
+       and older. The window is injected from
+       ``Settings.DEBRIEF_NUDGE_FRESHNESS_HOURS``.
+    2. **Newest first (AC3).** Eligible sessions rank by session date
+       descending — the most recent memory is the most reliable one.
+    3. **Same-day tie-break (AC3).** Two slots on the same date rank by
+       planned load (``planned_tss``) descending: a key/intense session
+       outranks a routine endurance one. A slot whose load cell is not
+       numeric ranks last on its day (a genuine numeric ``0`` still outranks
+       an unknown load). NOTE: the endpoint's pending derivation keys
+       candidates by date, so at most one slot per date reaches this selector
+       today — the tie-break is a documented, unit-tested rule of the policy,
+       not a live end-to-end path (S2/S3: do not assume one).
+    4. **Budget (AC1/AC4).** Only the top-ranked candidate becomes
+       ``primary_nudge`` (or ``None``); every other eligible session
+       collapses into ``remaining_count`` — the payload never carries an
+       unbounded banner array.
+    """
+    eligible = [
+        item
+        for item in pending
+        if _session_age_hours(item.plan_session_key, today) <= freshness_hours
+    ]
+    eligible.sort(
+        key=lambda item: (
+            item.plan_session_key,
+            item.planned_tss is not None,
+            item.planned_tss or 0.0,
+        ),
+        reverse=True,
+    )
+    selected = eligible[:NUDGE_BUDGET]
+    return PendingDebriefResponse(
+        primary_nudge=selected[0] if selected else None,
+        remaining_count=len(eligible) - len(selected),
+    )
 
 
 async def upsert_week_adherence(

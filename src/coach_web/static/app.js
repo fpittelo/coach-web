@@ -2483,17 +2483,20 @@ function coachApp() {
     },
 
     loadPendingDebriefs() {
-      // Pending-debrief banner (#189 AC3, MADR-0010): fetched once at
-      // init. Passive by contract — a 401 (not signed in yet), a server
-      // failure or a transport error all degrade to no banner, never to
-      // an error surface (MADR-0010: degrade to silence).
+      // Pending-debrief nudge (#189 AC3, MADR-0010; bounded payload #476):
+      // fetched once at init. The payload carries at most ONE nudge
+      // (primary_nudge) plus a remainder count — the list is wrapped so the
+      // existing banner renders the single nudge; the compact quick-rate bar
+      // (#478) will replace this rendering. Passive by contract — a 401 (not
+      // signed in yet), a server failure or a transport error all degrade to
+      // no banner, never to an error surface (MADR-0010: degrade to silence).
       fetch("/api/debrief/pending")
         .then(async (response) => {
           if (!response.ok) {
             return;
           }
           const body = await response.json();
-          this.pendingDebriefs = body.pending || [];
+          this.pendingDebriefs = body.primary_nudge ? [body.primary_nudge] : [];
         })
         .catch(() => {
           // Passive reminder: silence is the failure mode.

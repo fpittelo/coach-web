@@ -28,7 +28,7 @@
 
 | Group | Variables | Notes |
 |:---|:---|:---|
-| **App** | `APP_HOST`, `APP_PORT`, `CORS_ORIGINS`, `LOG_LEVEL`, `CACHE_TTL_SECONDS`, `AGENT_MAX_TOOL_ITERATIONS` | uvicorn binding & app behaviour |
+| **App** | `APP_HOST`, `APP_PORT`, `CORS_ORIGINS`, `LOG_LEVEL`, `CACHE_TTL_SECONDS`, `AGENT_MAX_TOOL_ITERATIONS`, `DEBRIEF_NUDGE_FRESHNESS_HOURS` | uvicorn binding & app behaviour |
 | **Auth (OIDC)** | `AUTH_ENABLED`, `GOOGLE_OIDC_CLIENT_ID`, `GOOGLE_OIDC_CLIENT_SECRET`, `GOOGLE_OIDC_ISSUER`, `AUTH_WHITELIST_EMAILS`, `AUTH_SESSION_SECRET`, `AUTH_SESSION_TTL_SECONDS`, `AUTH_REDIRECT_URI` | opt-in; fail-closed boot when enabled but misconfigured |
 | **MCP sidecars** | `COACH_MCP_URL`, `GITHUB_MCP_URL`, `COACH_MCP_IMAGE`, `GITHUB_MCP_IMAGE` | compose service discovery (`http://coach-mcp:8000/sse`, `http://github-mcp:8001/`) |
 | **GitHub** | `GITHUB_TOKEN`, `GITHUB_REPO`, `GITHUB_PLAN_BRANCH`, `GITHUB_PLAN_DIR`, `GITHUB_TOOLSETS` | PAT scope: `repo:read` (dev/qa) / read+write to plan branch (prod) |
