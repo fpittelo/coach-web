@@ -51,10 +51,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # 1.3.dfsg+really1.3.1-1+b1, whose HIGH fixes (CVE-2026-76844, CVE-2026-85091)
 # are in trixie-security as 1.3.dfsg+really1.3.1-1+deb13u1, and libzstd1, whose
 # fix for CVE-2026-124851 is published in the same suite, so upgrade both
-# packages in place instead of accepting fixable findings. This is a no-op once
-# the base tag carries the fixes; the apt lists are removed in the same layer.
+# packages in place instead of accepting fixable findings. The same tag ships
+# glibc 2.41-12+deb13u5 with CVE-2026-136270 (HIGH, AT_SECURE privilege
+# escalation via OUTPUT_CHARSET), fixed in trixie-security as
+# 2.41-12+deb13u6, so libc6 and libc-bin are upgraded in place too (#480).
+# This is a no-op once the base tag carries the fixes; the apt lists are
+# removed in the same layer.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends --only-upgrade zlib1g libzstd1 && \
+    apt-get install -y --no-install-recommends --only-upgrade zlib1g libzstd1 libc6 libc-bin && \
     rm -rf /var/lib/apt/lists/*
 
 # Create non-root user and group (UID/GID 10001) and pre-create the
