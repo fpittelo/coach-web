@@ -1756,6 +1756,22 @@ def _dismissal_column_flags(db_path: Path) -> dict[str, tuple[bool, bool]]:
     return {row[1]: (bool(row[3]), bool(row[5])) for row in rows}
 
 
+def _debriefs_rows(db_path: Path) -> list[tuple[object, ...]]:
+    """Return every debriefs row as a full-column tuple (byte-level pins).
+
+    Used by the 0010 round-trip test to prove the C2 debrief rows — RPE and
+    notes ciphertext included — survive a downgrade/re-upgrade unchanged.
+    """
+    with _connect(db_path) as conn:
+        return [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT id, athlete_id, session_external_id, plan_session_key, rpe, "
+                "notes_encrypted, created_at, updated_at FROM debriefs ORDER BY id"
+            ).fetchall()
+        ]
+
+
 class TestDebriefDismissalMigration:
     """Migration 0010 creates the metadata-only dismissal flag store (#477).
 
@@ -1820,9 +1836,22 @@ class TestDebriefDismissalMigration:
 
         assert DEBRIEF_DISMISSAL_UNIQUE in _dismissal_table_sql(db_path)
 
-    def test_downgrade_to_0009_drops_the_table(self, db_path: Path) -> None:
-        """Downgrade 0010 → 0009 is clean: the table goes, the rest stays."""
+    def test_downgrade_to_0009_drops_the_table_data_destructively(self, db_path: Path) -> None:
+        """Downgrade 0010 → 0009 drops the metadata table, flag rows included.
+
+        Data-destructive by design (documented in migration 0010): losing a
+        dismissal flag merely re-enables the nudge, and the C2 ``debriefs``
+        rows are never touched by this migration.
+        """
         command.upgrade(alembic_config(), "head")
+        with _connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO debrief_dismissal_flags "
+                "(athlete_id, plan_session_key, dismissed_at) VALUES (1, '2026-12-10', 't')"
+            )
+            seeded = conn.execute("SELECT COUNT(*) FROM debrief_dismissal_flags").fetchone()[0]
+        assert seeded == 1
+
         command.downgrade(alembic_config(), "0009")
 
         tables = _table_names(db_path)
@@ -1830,18 +1859,50 @@ class TestDebriefDismissalMigration:
         assert "debriefs" in tables
         assert "agent_settings" in tables
 
-    def test_round_trip_0009_0010_0009_head(self, db_path: Path) -> None:
-        """0009 → 0010 → 0009 → head replays cleanly (AC4 round trip)."""
+        command.upgrade(alembic_config(), "head")
+        with _connect(db_path) as conn:
+            count = conn.execute("SELECT COUNT(*) FROM debrief_dismissal_flags").fetchone()[0]
+        assert count == 0
+
+    def test_round_trip_0009_0010_0009_head_keeps_debriefs_byte_identical(
+        self, db_path: Path
+    ) -> None:
+        """0009 → 0010 → 0009 → head replays cleanly (AC4 round trip).
+
+        Non-vacuous data pin: one dismissal flag AND one encrypted debrief
+        row exist before the downgrade. The downgrade drops the flag table
+        (its row is gone — data-destructive by design) while the C2
+        ``debriefs`` row survives byte-identically; the re-upgrade recreates
+        an EMPTY flag table (no backfill) and leaves the debrief row intact.
+        """
         command.upgrade(alembic_config(), "0009")
         assert "debrief_dismissal_flags" not in _table_names(db_path)
 
         command.upgrade(alembic_config(), "head")
         assert tuple(_dismissal_column_flags(db_path)) == EXPECTED_DEBRIEF_DISMISSAL_COLUMNS
+        with _connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO debrief_dismissal_flags "
+                "(athlete_id, plan_session_key, dismissed_at) VALUES (1, '2026-12-10', 'flag')"
+            )
+            conn.execute(
+                "INSERT INTO debriefs "
+                "(athlete_id, plan_session_key, rpe, notes_encrypted, created_at, updated_at) "
+                "VALUES (1, '2026-12-10', 'gAAAAABmXk3test-token-shape', "
+                "'gAAAAABmXk3test-notes-token', 't1', 't2')"
+            )
+        debriefs_before = _debriefs_rows(db_path)
+        assert len(debriefs_before) == 1
+        with _connect(db_path) as conn:
+            flag_before = conn.execute("SELECT COUNT(*) FROM debrief_dismissal_flags").fetchone()[0]
+        assert flag_before == 1
 
         command.downgrade(alembic_config(), "0009")
         assert "debrief_dismissal_flags" not in _table_names(db_path)
+        assert _debriefs_rows(db_path) == debriefs_before
 
         command.upgrade(alembic_config(), "head")
         with _connect(db_path) as conn:
-            count = conn.execute("SELECT COUNT(*) FROM debrief_dismissal_flags").fetchone()[0]
-        assert count == 0
+            flag_count = conn.execute("SELECT COUNT(*) FROM debrief_dismissal_flags").fetchone()[0]
+        assert flag_count == 0
+        assert _debriefs_rows(db_path) == debriefs_before

@@ -56,6 +56,7 @@ from typing import Literal
 from cryptography.fernet import Fernet, InvalidToken
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import CheckConstraint, Float, Integer, Text, UniqueConstraint, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -619,12 +620,15 @@ async def dismiss_debrief_nudges(
 ) -> int:
     """Persist dismissal flags for the given session keys (#477 AC1/AC3).
 
-    One transaction, one row per (athlete, session) — the UNIQUE constraint
-    makes a repeated dismissal an idempotent no-op, so a double-clicked × or
-    a retried Skip all never duplicates state. Returns the number of NEW
-    rows written (0 when every key was already dismissed, or the set is
-    empty). The write is metadata only: no cipher is involved and no
-    ``debriefs`` row is ever created — a dismissed session stays unrated.
+    One statement, one row per (athlete, session): a single atomic
+    conflict-tolerant insert (SQLite ``ON CONFLICT DO NOTHING`` on the
+    UNIQUE ``(athlete_id, plan_session_key)`` pair). A repeated dismissal —
+    or the loser of a concurrent double-click race — is an idempotent no-op
+    rather than an ``IntegrityError`` (no spurious 503), and ``RETURNING``
+    reports exactly the NEWLY written keys. Returns that count (0 when every
+    key was already dismissed, or the set is empty). The write is metadata
+    only: no cipher is involved and no ``debriefs`` row is ever created — a
+    dismissed session stays unrated.
 
     Callers own the key set: ``POST /api/debrief/nudge/dismiss`` passes the
     one visible ``plan_session_key``; ``.../dismiss-all`` passes the whole
@@ -634,27 +638,26 @@ async def dismiss_debrief_nudges(
     keys = sorted(set(plan_session_keys))
     if not keys:
         return 0
-    existing = await session.execute(
-        select(DebriefDismissalRow.plan_session_key).where(
-            DebriefDismissalRow.athlete_id == athlete_id,
-            DebriefDismissalRow.plan_session_key.in_(keys),
-        )
-    )
-    already_dismissed = {key for (key,) in existing.all()}
-    new_keys = [key for key in keys if key not in already_dismissed]
-    if not new_keys:
-        return 0
     now = _utc_now_iso()
-    for key in new_keys:
-        session.add(
-            DebriefDismissalRow(
-                athlete_id=athlete_id,
-                plan_session_key=key,
-                dismissed_at=now,
-            )
+    statement = (
+        sqlite_insert(DebriefDismissalRow)
+        .values(
+            [
+                {
+                    "athlete_id": athlete_id,
+                    "plan_session_key": key,
+                    "dismissed_at": now,
+                }
+                for key in keys
+            ]
         )
+        .on_conflict_do_nothing(index_elements=["athlete_id", "plan_session_key"])
+        .returning(DebriefDismissalRow.plan_session_key)
+    )
+    result = await session.execute(statement)
+    written = list(result.scalars().all())
     await session.commit()
-    return len(new_keys)
+    return len(written)
 
 
 # ---------------------------------------------------------------------------

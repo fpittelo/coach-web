@@ -637,6 +637,33 @@ class TestDismissDebriefNudges:
 
         assert (first, second) == (1, 0)
 
+    async def test_an_already_written_flag_is_a_conflict_tolerant_noop(
+        self, db_session_factory, db_path: Path
+    ) -> None:
+        """The concurrent double-× loser no longer raises (ON CONFLICT DO NOTHING).
+
+        The flag exists before the call (the race winner's commit): the
+        atomic conflict-tolerant insert reports zero new rows instead of an
+        ``IntegrityError`` that the endpoint would map to a spurious 503.
+        """
+        with sqlite3.connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO debrief_dismissal_flags "
+                "(athlete_id, plan_session_key, dismissed_at) "
+                "VALUES (?, '2026-10-05', 'winner')",
+                (DEFAULT_ATHLETE_ID,),
+            )
+
+        async with db_session_factory() as session:
+            written = await dismiss_debrief_nudges(
+                session, athlete_id=DEFAULT_ATHLETE_ID, plan_session_keys=["2026-10-05"]
+            )
+
+        assert written == 0
+        with sqlite3.connect(db_path) as conn:
+            count = conn.execute("SELECT COUNT(*) FROM debrief_dismissal_flags").fetchone()[0]
+        assert count == 1
+
     async def test_empty_keys_write_nothing(self, db_session_factory, db_path: Path) -> None:
         """An empty write set commits nothing (the Skip-all empty state)."""
         async with db_session_factory() as session:

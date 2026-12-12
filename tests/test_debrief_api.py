@@ -1053,6 +1053,30 @@ class TestDebriefAuth:
 
         assert response.status_code == 401
 
+    def test_athlete_b_cannot_dismiss_athlete_a_pending_nudge(
+        self, migrated_db: Path, monkeypatch
+    ) -> None:
+        """#477 AC4: the dismissal athlete is the cookie's, never the body's.
+
+        The plan draft is shared (single-athlete plan store), so the session
+        is legitimately pending for BOTH whitelisted athletes. B's dismissal
+        must clear only B's nudge — A's remains, and the persisted flag is
+        scoped to B's id.
+        """
+        key = _seed_fresh_session(migrated_db, days_ago=1)
+        client = self._auth_client(monkeypatch, [OWNER_EMAIL, OTHER_EMAIL])
+
+        client.cookies.set(SESSION_COOKIE, self._session_cookie(OTHER_EMAIL))
+        dismissed = client.post("/api/debrief/nudge/dismiss", json={"plan_session_key": key})
+        assert dismissed.status_code == 200
+
+        client.cookies.set(SESSION_COOKIE, self._session_cookie(OWNER_EMAIL))
+        pending = client.get("/api/debrief/pending")
+
+        assert pending.status_code == 200
+        assert pending.json()["primary_nudge"]["plan_session_key"] == key
+        assert _dismissal_rows(migrated_db) == [(athlete_id_from_email(OTHER_EMAIL), key)]
+
     def test_athlete_b_cannot_read_athlete_a_debrief_state(
         self, migrated_db: Path, monkeypatch, encryption_key
     ) -> None:

@@ -202,6 +202,8 @@ All timestamps are UTC ISO-8601 TEXT (SQLite convention); JSON payloads use the 
 | `reason` | TEXT | nullable — **bounded to a fixed enum** (`done`, `not-today`, `injury`) per security review F10; free-text health context must not land here |
 | `expires_at` | TEXT | nullable — flag auto-ignorable after this point (banner may re-surface) |
 
+**As built (#477)** — the shipped table (migration `0010`) is `id`, `athlete_id` (per-athlete isolation, #189), `plan_session_key` (the session's ISO date, replacing `session_date`), `dismissed_at`, with `UNIQUE (athlete_id, plan_session_key)` for idempotent dismissal. `reason` and `expires_at` are intentionally **not** shipped: no UI or AC supplies a reason (the F10 `done` | `not-today` | `injury` enum is deferred until one does — and `injury` must be re-reviewed as C2 before it may ever land in this otherwise health-free table), and a sticky dismissal never expires (AC2: dismissed sessions never resurface).
+
 Indexes: `debrief_entries(session_date)`, `debrief_entries(intervals_workout_id)`, `plan_drafts(week_start_date)`, `periodization_phases(objective_id)`, `weekly_reviews(week_start_date)` (unique).
 
 ### Migration strategy
