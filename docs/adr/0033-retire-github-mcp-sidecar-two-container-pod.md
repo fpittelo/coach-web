@@ -25,7 +25,7 @@ This ADR amends MADR-0027 (Amendment 0006) and the STRIDE boundaries in `docs/se
 - **D2 — Least privilege / secret-surface minimization (MADR-0008, home-governance §security):** a runtime secret that serves a retired write path must be retired; every secret in the pod must map to a live capability.
 - **D3 — nLPD data-boundary hygiene:** athlete training plans must not be written to a third GitHub repository as a side effect of approval; durable storage stays in the encrypted snapshot store (MADR-0032, europe-west6).
 - **D4 — Fail-closed dispatch (STRIDE B10):** with a single sidecar, any tool name that is not a coach-mcp or synthetic tool must be refused by default — the multi-server catalogue scan becomes dead logic and its removal must not weaken refusal behavior.
-- **D5 — Rollback safety:** N-1 revision rollback must remain possible after deploy; therefore the Secret Manager `GITHUB_TOKEN` object is retired only **after** the first healthy 2-container revision is verified (ordering constraint, owned by #443).
+- **D5 — Rollback safety:** N-1 revision rollback must remain possible after deploy — valid **only until step (7) of condition C3** (C4); the Secret Manager `GITHUB_TOKEN` object is retired per the C3 ordering (owned by #443 + PO runbook).
 - **D6 — KIS/YAGNI:** no replacement GitHub integration is built; the capability is deleted, not migrated.
 - **D7 — Repudiation trail must not weaken (STRIDE B6):** plan approval keeps an audit trail of equivalent strength after the GitHub commit attestation disappears.
 
@@ -102,7 +102,7 @@ The six decisions below are **binding on #442/#443** (recorded to prevent mid-st
 | `specifications.md` module-tree github lines | `docs/specifications.md:73,83` | delete (assigned #442, Decision 6) |
 | Residual gate | `grep -rIn 'github' src/coach_web` | must return only `alembic/versions/0003_plan_drafts.py` + `microcycle.py:332` |
 
-## Appendix B — Binding conditions C1–C8 (@cyber-security MADR-0008 verdict 2026-12-12, embedded verbatim; ACCEPTANCE GATE)
+## Appendix B — Binding conditions C1–C8 (@cyber-security MADR-0008 verdict 2026-12-12; condensed — the verdict on issue #441, comment 7651052319, is normative; ACCEPTANCE GATE)
 
 > Verdict: **APPROVE WITH CONDITIONS** (posted on PR #489 and issue #441). Status may flip to `accepted` only after these conditions are embedded (this revision) and PO sign-off is recorded. #442 carries C1/C6, #443 carries C3/C5/C7 as **binding ACs**.
 
