@@ -893,6 +893,9 @@ class TestDivergenceDigestScope:
         endpoints (``/api/debrief/nudge/dismiss`` and ``.../dismiss-all``)
         are sanctioned surface; their contract is pinned by
         :mod:`tests.test_debrief_api`.
+        Superseded for #478 (epic #474 S3): the dedicated non-LLM quick-rate
+        save (``/api/debrief/quick-rate``) is sanctioned surface; its
+        contract is pinned by :mod:`tests.test_debrief_api`.
         """
         app = create_app(settings)
         api_paths = {
@@ -908,6 +911,7 @@ class TestDivergenceDigestScope:
             "/api/objectives",
             "/api/periodization/approve",
             "/api/debrief",
+            "/api/debrief/quick-rate",
             "/api/debrief/pending",
             "/api/debrief/nudge/dismiss",
             "/api/debrief/nudge/dismiss-all",

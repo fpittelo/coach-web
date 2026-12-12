@@ -94,9 +94,12 @@ from coach_web.conversation_context import (
 from coach_web.db import build_db_engine, build_session_factory
 from coach_web.debrief import (
     DEFAULT_ATHLETE_ID,
+    QUICK_RATE_RPE,
     DebriefMirrorOutcome,
     DebriefNudgeDismissRequest,
     DebriefNudgeDismissResponse,
+    DebriefQuickRateRequest,
+    DebriefQuickRateResponse,
     DebriefSaveRequest,
     DebriefSaveResponse,
     PendingDebriefResponse,
@@ -106,6 +109,9 @@ from coach_web.debrief import (
     decrypt_rpe,
     dismiss_debrief_nudges,
     divergence_digest_text,
+    filter_fresh_pending,
+    find_prescribed_zone,
+    is_significant_divergence,
     list_debrief_rpes,
     list_pending_debriefs,
     parse_plan_day_rows,
@@ -1064,6 +1070,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     athlete_id=athlete_id,
                     today=today,
                 )
+                # Freshness window (#478, S1-routed deferral): the digest and
+                # the inline nudge share ONE filter. Before #478 the digest
+                # consumed the unfiltered derivation, so a months-old unrated
+                # session could still open the request_rpe flow from the chat
+                # prompt while the inline bar (correctly) stayed silent. A
+                # stale session now leaves BOTH surfaces: it stays unrated,
+                # and the adherence/divergence digests keep counting it as
+                # missed (no data is destroyed — only the prompt is bounded).
+                pending_debriefs = filter_fresh_pending(
+                    pending_debriefs,
+                    today=today,
+                    freshness_hours=settings.DEBRIEF_NUDGE_FRESHNESS_HOURS,
+                )
                 # The divergence digest's executed side (#236, #243): key →
                 # RPE, decrypted SERVER-SIDE from the stored Fernet tokens —
                 # the notes_encrypted column is never selected (C-S2-2). A
@@ -1921,6 +1940,100 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             plan_session_key=row.plan_session_key,
             rpe=rpe_value,
             mirror=mirror,
+            week_adherence=week_adherence,
+        )
+
+    @application.post(
+        "/api/debrief/quick-rate",
+        response_model=DebriefQuickRateResponse,
+        status_code=201,
+        tags=["debrief"],
+    )
+    async def post_debrief_quick_rate_endpoint(
+        request: Request,
+        payload: DebriefQuickRateRequest,
+    ) -> DebriefQuickRateResponse | JSONResponse:
+        """Save one quick-rate chip in a single fast, NON-LLM call (#478 AC3).
+
+        The compact bar's chips post here directly: the endpoint maps the chip
+        to the fixed RPE of :data:`coach_web.debrief.QUICK_RATE_RPE`, persists
+        it through the SAME encrypted repository call as the full check-in
+        (C2 ciphertext at rest, no plaintext fallback — a missing/invalid key
+        answers the fixed 503 vocabulary and writes nothing), and returns the
+        recomputed bounded nudge payload so the bar advances (or disappears)
+        without a second round trip. No agent, no MCP hub and no
+        Intervals.icu call happen on this path (AC3).
+
+        The anomaly verdict (#478 AC4) is computed here from the planned day
+        row's prescribed zone vs the reported RPE: only a significant
+        divergence offers the non-blocking discuss affordance — a normal
+        rating never starts a chat turn. The week adherence metric rides
+        along best-effort, exactly like the full save path (#234, C3).
+        """
+        settings: Settings = request.app.state.settings
+        try:
+            cipher = build_debrief_cipher(settings)
+        except EncryptionUnavailableError as exc:
+            logger.warning("Quick rate unavailable: %s", exc)
+            return JSONResponse(status_code=503, content=encryption_reason_payload(exc.reason))
+        athlete_id = _athlete_id_for_session(settings, request.cookies.get(SESSION_COOKIE))
+        rpe = QUICK_RATE_RPE[payload.rating]
+        session_factory = request.app.state.db_session_factory
+        today = date.today()
+        try:
+            async with session_factory() as session:
+                row = await save_debrief(
+                    session,
+                    athlete_id=athlete_id,
+                    payload=DebriefSaveRequest(
+                        plan_session_key=payload.plan_session_key,
+                        rpe=rpe,
+                    ),
+                    cipher=cipher,
+                )
+                prescribed_zone = await find_prescribed_zone(
+                    session, plan_session_key=payload.plan_session_key
+                )
+                pending = await list_pending_debriefs(session, athlete_id=athlete_id, today=today)
+        except (OSError, SQLAlchemyError) as exc:
+            logger.warning("Quick rate persistence failed (%s)", type(exc).__name__)
+            raise HTTPException(status_code=503, detail=GENERIC_PERSISTENCE_DETAIL) from exc
+        # The encrypted debrief row is committed: schedule the durable
+        # checkpoint before the derived/best-effort steps below (C5).
+        _notify_snapshot_dirty(request)
+        stored_rpe_token = row.rpe
+        if stored_rpe_token is None:
+            # Unreachable via save_debrief; a tampered store fails closed
+            # instead of echoing a bogus RPE (#243 posture).
+            raise HTTPException(status_code=503, detail=GENERIC_PERSISTENCE_DETAIL)
+        try:
+            rpe_value = decrypt_rpe(cipher, stored_rpe_token)
+        except InvalidToken as exc:
+            logger.warning("Quick rate response RPE undecryptable: %s", exc)
+            raise HTTPException(status_code=503, detail=GENERIC_PERSISTENCE_DETAIL) from exc
+        # Weekly adherence metric (#234 AC2): the quick rating IS a debrief,
+        # so the event-driven recompute runs on this path too — counts and
+        # percentages only (C3), best-effort like the full save.
+        week_adherence: WeekAdherenceMetric | None = None
+        try:
+            async with session_factory() as session:
+                week_adherence = await upsert_week_adherence(
+                    session, athlete_id=athlete_id, plan_session_key=payload.plan_session_key
+                )
+        except (OSError, SQLAlchemyError) as exc:
+            logger.warning("Week adherence upsert failed (%s)", type(exc).__name__)
+        if week_adherence is not None:
+            _notify_snapshot_dirty(request)
+        return DebriefQuickRateResponse(
+            status="saved",
+            plan_session_key=row.plan_session_key,
+            rpe=rpe_value,
+            next_nudge=select_debrief_nudge_payload(
+                pending, today=today, freshness_hours=settings.DEBRIEF_NUDGE_FRESHNESS_HOURS
+            ),
+            discuss_with_coach=is_significant_divergence(
+                prescribed_zone=prescribed_zone, rpe=rpe_value
+            ),
             week_adherence=week_adherence,
         )
 

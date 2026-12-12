@@ -62,10 +62,11 @@
  * persists per athlete, and the card collapses to the one-line summary
  * carried by the role="status" note. A 401 surfaces "Please sign in." and
  * a 503 renders the fixed encryption vocabulary (DEBRIEF_ERROR_CODES
- * mirror, generic fallback kept). The pending-debrief banner (MADR-0010)
- * is fetched once at init from GET /api/debrief/pending — passive,
- * dismissible, metadata-only; LOG IT prefills the composer (never
- * auto-send, PO Q8).
+ * mirror, generic fallback kept). The quick-rate bar (#478) is fetched
+ * once at init from GET /api/debrief/pending — passive, dismissible,
+ * metadata-only (relative date, title, planned load); the four rating
+ * chips post to the dedicated non-LLM endpoint POST /api/debrief/quick-rate
+ * and the bar advances with the returned bounded payload.
  *
  * Debrief summary & ICU mirror (#190): the debrief_summary SSE event
  * carries the server-built planned-vs-executed card (built from the
@@ -147,7 +148,7 @@
  * drives the SAME client-side AbortController path resetChat() uses
  * (finishStream finalizes the partial assistant message and clears the
  * stream state; no error banner, no new server endpoint). The greeting
- * (empty thread, no pending-debrief banner) carries a time-of-day
+ * (empty thread, no quick-rate bar) carries a time-of-day
  * salutation bound via x-text only (ADR-006 §9) — the client holds no
  * athlete name, so the salutation stays generic.
  *
@@ -499,15 +500,34 @@ function coachApp() {
     // rule). The stepper value and notes ride their own slices; LOG
     // CHECK-IN posts {plan_session_key, rpe, notes} to POST /api/debrief
     // and the card collapses to the one-line summary carried by the
-    // role="status" note. pendingDebriefs is the passive banner list
-    // fetched once at init (GET /api/debrief/pending, MADR-0010) —
-    // metadata only (session key + title, never notes or RPE).
+    // role="status" note.
     rpe: null,
     rpeMessageIndex: -1,
     rpeApproval: { state: "idle", message: "" },
     rpeValue: 5,
     rpeNotes: "",
-    pendingDebriefs: [],
+    // Quick-rate bar (#478, epic #474 S3): the bounded nudge payload
+    // (primary_nudge + remaining_count, #476) rendered as ONE compact row.
+    // A chip posts to the dedicated non-LLM endpoint and the response
+    // carries the next bounded payload, so the bar advances in one round
+    // trip. quickRating is the in-flight guard (null = chips enabled),
+    // quickRateDiscuss is the server's anomaly verdict (#478 AC4), and
+    // composerFocused/quickRateSuppressed step the bar aside (AC5).
+    // Metadata only — the payload never carries notes or RPE (nLPD).
+    quickRateNudge: null,
+    quickRateRemaining: 0,
+    quickRateChips: [
+      { rating: "easy", label: "Easy" },
+      { rating: "on_target", label: "On target" },
+      { rating: "tough", label: "Tough" },
+      { rating: "wrecked", label: "Wrecked" },
+    ],
+    quickRating: null,
+    quickRateDiscuss: false,
+    quickRateDiscussKey: "",
+    quickRateDiscussTitle: "",
+    composerFocused: false,
+    quickRateSuppressed: false,
     // Debrief summary card (#190): the server-built planned-vs-executed
     // card arrives on the debrief_summary SSE event — pinned to the
     // message that fetched it (#82 replacement rule). mirrorToIcu is the
@@ -612,9 +632,9 @@ function coachApp() {
       // completed final message is announced by the done handler. Tokens
       // never announce.
       this.$watch("phase", (phase) => this.announcePhase(phase));
-      // Pending-debrief banner (#189, MADR-0010): fetched once at init —
+      // Pending-debrief nudge (#189 AC3, MADR-0010): fetched once at init —
       // the only non-SSE data path (#165). Passive: any failure degrades
-      // to no banner, never to an error surface.
+      // to no bar, never to an error surface.
       this.loadPendingDebriefs();
       // Conversation rehydrate (#351 AC1/AC4): the server opts the page into
       // the restore ONLY for an authenticated session. The flag is read from
@@ -1314,6 +1334,12 @@ function coachApp() {
       if (!message || this.streaming) {
         return;
       }
+      // Quick-rate bar (#478 AC5): a sent message steps the bar out of the
+      // way for the rest of the conversation — the coach owns the surface
+      // now (it can still open the check-in from the prompt digest). A new
+      // nudge payload (init / dismissal refetch / quick-rate response)
+      // re-arms it via applyDebriefNudge().
+      this.quickRateSuppressed = true;
       // Receipt stamp (#279 AC2): client clock at push time — in-memory
       // only, stripped from the history replay (never transmitted).
       this.messages.push(stampReceipt({ role: "user", content: message }));
@@ -1894,14 +1920,21 @@ function coachApp() {
       this.periodizationMessageIndex = -1;
       this.periodizationApproval = { state: "idle", message: "" };
       // Check-in card (#189): a chat reset clears the debrief state — the
-      // pending banner is page-level state and survives (MADR-0010).
+      // quick-rate nudge is page-level state and survives (MADR-0010).
       this.rpe = null;
       this.rpeMessageIndex = -1;
       this.rpeApproval = { state: "idle", message: "" };
       this.rpeValue = 5;
       this.rpeNotes = "";
+      // Quick-rate slices (#478): the bar's nudge survives a reset, the
+      // in-flight chip guard and the anomaly affordance do not.
+      this.quickRating = null;
+      this.quickRateDiscuss = false;
+      this.quickRateDiscussKey = "";
+      this.quickRateDiscussTitle = "";
+      this.quickRateSuppressed = false;
       // Debrief summary card + mirror consent (#190): a chat reset clears
-      // both — the pending banner is page-level state and survives.
+      // both — the quick-rate nudge is page-level state and survives.
       this.debriefSummary = null;
       this.debriefSummaryMessageIndex = -1;
       this.mirrorToIcu = false;
@@ -2371,9 +2404,10 @@ function coachApp() {
     // notes} to POST /api/debrief — the server encrypts the notes (C2)
     // and persists per athlete. The card collapses to the one-line
     // summary carried by the role="status" note; Skip dismisses without
-    // persisting. The pending-debrief banner (MADR-0010) is fetched once
-    // at init and stays passive: LOG IT prefills the composer (never
-    // auto-send, PO Q8), × dismisses client-only.
+    // persisting. The quick-rate bar (#478) is fetched once at init and
+    // stays passive: chips save through the non-LLM fast endpoint, × and
+    // Skipped persist the S2 dismissal flags, and the anomaly affordance
+    // only prefills the composer (never auto-send).
     // ------------------------------------------------------------------
 
     stepRpe(delta) {
@@ -2483,47 +2517,160 @@ function coachApp() {
     },
 
     loadPendingDebriefs() {
-      // Pending-debrief nudge (#189 AC3, MADR-0010; bounded payload #476):
-      // fetched once at init. The payload carries at most ONE nudge
-      // (primary_nudge) plus a remainder count — the list is wrapped so the
-      // existing banner renders the single nudge; the compact quick-rate bar
-      // (#478) will replace this rendering. Passive by contract — a 401 (not
-      // signed in yet), a server failure or a transport error all degrade to
-      // no banner, never to an error surface (MADR-0010: degrade to silence).
+      // Quick-rate bar loader (#189 AC3, MADR-0010; bounded payload #476,
+      // compact bar #478): fetched once at init. The payload carries at most
+      // ONE nudge (primary_nudge) plus a remainder count — a silent revert to
+      // the retired unbounded `body.pending` array would render ZERO nudges.
+      // Passive by contract — a 401 (not signed in yet), a server failure or
+      // a transport error all degrade to no bar, never to an error surface
+      // (MADR-0010: degrade to silence).
       fetch("/api/debrief/pending")
         .then(async (response) => {
           if (!response.ok) {
             return;
           }
           const body = await response.json();
-          this.pendingDebriefs = body.primary_nudge ? [body.primary_nudge] : [];
+          this.applyDebriefNudge(body);
         })
         .catch(() => {
           // Passive reminder: silence is the failure mode.
         });
     },
 
-    prefillDebrief(item) {
-      // LOG IT (PO Q8): prefill-and-focus — NEVER auto-send. The coach's
-      // next turn opens the check-in card via rpe_request.
-      this.input = "How did " + item.session_title + " on " + item.plan_session_key + " feel? ";
+    applyDebriefNudge(body) {
+      // Bounded payload → bar state (#476 AC4, #478 AC3): one nudge plus the
+      // remainder count. An absent/malformed body clears the bar. A fresh
+      // payload also re-arms the bar after a send stepped it aside (AC5).
+      this.quickRateNudge = body && body.primary_nudge ? body.primary_nudge : null;
+      this.quickRateRemaining = body && body.remaining_count ? body.remaining_count : 0;
+      this.quickRating = null;
+      this.quickRateSuppressed = false;
+    },
+
+    relativeDayLabel(key) {
+      // Memory anchor (#478 AC2): whole-day distance from the client's
+      // calendar day — "Yesterday" is the common case, older sessions name
+      // the count. Pure formatting of the server-owned key; no clock is
+      // persisted and nothing is transmitted.
+      if (!key) {
+        return "";
+      }
+      const then = new Date(key + "T00:00:00");
+      if (Number.isNaN(then.getTime())) {
+        return "";
+      }
+      const now = new Date();
+      const dayMs = 86400000;
+      const todayUtc = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+      const thenUtc = Date.UTC(then.getFullYear(), then.getMonth(), then.getDate());
+      const days = Math.round((todayUtc - thenUtc) / dayMs);
+      if (days === 1) {
+        return "Yesterday";
+      }
+      if (days > 1) {
+        return days + " days ago";
+      }
+      return "Today";
+    },
+
+    quickRate(rating) {
+      // One-click save (#478 AC3): the dedicated fast endpoint bypasses the
+      // LLM entirely (no agent, no hub). The in-flight guard blocks double
+      // submits; the response carries the next bounded payload, so the bar
+      // advances to the next eligible nudge — or disappears — in this single
+      // round trip. A failure restores the chips and stays passive (no error
+      // banner: MADR-0010 degrade-to-silence).
+      if (!this.quickRateNudge || this.quickRating !== null) {
+        return;
+      }
+      const key = this.quickRateNudge.plan_session_key;
+      const title = this.quickRateNudge.session_title;
+      this.quickRating = rating;
+      fetch("/api/debrief/quick-rate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan_session_key: key, rating: rating }),
+      })
+        .then(async (response) => {
+          if (!response.ok) {
+            this.quickRating = null;
+            return;
+          }
+          const body = await response.json();
+          this.applyDebriefNudge(body.next_nudge);
+          if (body.discuss_with_coach) {
+            // Anomaly affordance (#478 AC4): offered AFTER the save, never a
+            // chat turn on a normal rating.
+            this.quickRateDiscussKey = key;
+            this.quickRateDiscussTitle = title;
+            this.quickRateDiscuss = true;
+          }
+        })
+        .catch(() => {
+          this.quickRating = null;
+        });
+    },
+
+    discussWithCoach() {
+      // Single-click, non-blocking (#478 AC4): prefill-and-focus the
+      // composer — NEVER auto-send (the athlete owns the turn). Dismissing
+      // the affordance persists nothing.
+      if (!this.quickRateDiscussKey) {
+        return;
+      }
+      this.input =
+        "Let's talk about " +
+        this.quickRateDiscussTitle +
+        " on " +
+        this.quickRateDiscussKey +
+        " — it felt harder than the plan prescribed. How should I adjust? ";
+      this.quickRateDiscuss = false;
+      this.quickRateDiscussKey = "";
+      this.quickRateDiscussTitle = "";
       this.$refs.composer.focus();
     },
 
+    skipQuickRate() {
+      // Skipped (#478 AC2): the same persisted dismissal as the × (S2
+      // endpoint) — the session never resurfaces and the bar advances to the
+      // next eligible nudge on the refetch.
+      if (!this.quickRateNudge) {
+        return;
+      }
+      this.dismissPendingDebrief(this.quickRateNudge.plan_session_key);
+    },
+
     dismissPendingDebrief(key) {
-      // Persisted dismissal (#477 AC1/AC2): the × hides the banner
-      // optimistically and posts the key to the lightweight, non-LLM
+      // Persisted dismissal (#477 AC1/AC2): the × (and Skipped) hides the
+      // bar optimistically and posts the key to the lightweight, non-LLM
       // dismissal endpoint — the dismissal then survives reloads and later
-      // logins. A failed write keeps the passive posture (MADR-0010:
-      // degrade to silence, never an error banner); the reminder may
-      // reappear on the next page load.
-      this.pendingDebriefs = this.pendingDebriefs.filter(
-        (item) => item.plan_session_key !== key
-      );
+      // logins. The bar then refetches its bounded payload so it advances to
+      // the next eligible nudge, or disappears (#478 AC3). A failed write
+      // keeps the passive posture (MADR-0010: degrade to silence, never an
+      // error banner); the reminder may reappear on the next page load.
+      if (this.quickRateNudge && this.quickRateNudge.plan_session_key === key) {
+        this.quickRateNudge = null;
+        this.quickRateRemaining = 0;
+      }
       fetch("/api/debrief/nudge/dismiss", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ plan_session_key: key }),
+      })
+        .then(() => this.loadPendingDebriefs())
+        .catch(() => {
+          // Passive reminder: silence is the failure mode.
+        });
+    },
+
+    skipAllNudges() {
+      // `+N older` (#478 AC2 overflow): the bounded payload carries no list
+      // to expand, so this control clears the whole backlog through S2's bulk
+      // dismissal endpoint (metadata-only flags — no debrief row, no LLM).
+      this.quickRateNudge = null;
+      this.quickRateRemaining = 0;
+      fetch("/api/debrief/nudge/dismiss-all", {
+        method: "POST",
       }).catch(() => {
         // Passive reminder: silence is the failure mode.
       });

@@ -38,6 +38,7 @@ from coach_web.config import get_settings
 from coach_web.debrief import (
     DEFAULT_ATHLETE_ID,
     MAX_DEBRIEF_NOTES_LENGTH,
+    QUICK_RATE_RPE,
     DebriefRow,
     DebriefSaveRequest,
     PendingDebrief,
@@ -47,6 +48,8 @@ from coach_web.debrief import (
     build_debrief_cipher,
     decrypt_rpe,
     dismiss_debrief_nudges,
+    filter_fresh_pending,
+    is_significant_divergence,
     list_debrief_rpes,
     list_pending_debriefs,
     parse_plan_day_rows,
@@ -1023,3 +1026,76 @@ class TestPlannedLoadParsing:
         sessions = parse_plan_day_rows(line)
 
         assert sessions[0].planned_tss is None
+
+
+class TestQuickRateRubric:
+    """Quick-rate chips, the prescribed-intensity rubric & the freshness filter.
+
+    #478 (epic #474 S3) adds the one-click rating path: four chips map to a
+    fixed RPE (documented rubric, pinned here), the anomaly affordance is a
+    PURE function of (prescribed zone, reported RPE), and the freshness
+    window is shared with the coach-prompt digest so a stale session can
+    never trigger an RPE flow anywhere.
+    """
+
+    TODAY = date(2026, 12, 12)
+
+    def test_the_chip_to_rpe_mapping_is_the_documented_rubric(self) -> None:
+        """AC3: Easy/On target/Tough/Wrecked map to 2/5/8/10."""
+        assert QUICK_RATE_RPE == {"easy": 2, "on_target": 5, "tough": 8, "wrecked": 10}
+
+    def test_the_prescribed_zone_is_parsed_from_the_focus_cell(self) -> None:
+        """ "Endurance Z2" prescribes zone 2; a range cell takes the top zone."""
+        endurance = parse_plan_day_rows("| sat | 2026-12-12 | Long ride | Endurance Z2 | 90 | 2h |")
+        threshold = parse_plan_day_rows("| tue | 2026-12-08 | Threshold 3x12 | Z4–Z5 | 95 | 80m |")
+
+        assert endurance[0].prescribed_zone == 2
+        assert threshold[0].prescribed_zone == 5
+
+    def test_an_endurance_keyword_without_a_zone_maps_to_zone_2(self) -> None:
+        """A prose focus ("Recovery spin") still expresses an easy prescription."""
+        sessions = parse_plan_day_rows("| mon | 2026-12-07 | Spin | Recovery ride | 30 | 40m |")
+
+        assert sessions[0].prescribed_zone == 2
+
+    def test_a_cell_without_a_prescription_yields_none(self) -> None:
+        """No zone token and no endurance keyword → no prescribed intensity."""
+        sessions = parse_plan_day_rows("| sun | 2026-12-06 | Skills | — | 20 | 30m |")
+
+        assert sessions[0].prescribed_zone is None
+
+    def test_endurance_rated_tough_or_wrecked_is_a_divergence(self) -> None:
+        """AC4 rubric: Z2 prescribed + Tough (8) / Wrecked (10) diverges."""
+        assert is_significant_divergence(prescribed_zone=2, rpe=8) is True
+        assert is_significant_divergence(prescribed_zone=2, rpe=10) is True
+        assert is_significant_divergence(prescribed_zone=1, rpe=8) is True
+
+    def test_normal_endurance_ratings_are_not_a_divergence(self) -> None:
+        """AC4: Easy (2) / On target (5) never triggers the discuss affordance."""
+        assert is_significant_divergence(prescribed_zone=2, rpe=2) is False
+        assert is_significant_divergence(prescribed_zone=2, rpe=5) is False
+        # 7 is the classic flagged-exertion floor but not yet a Z2 divergence.
+        assert is_significant_divergence(prescribed_zone=2, rpe=7) is False
+
+    def test_hard_prescriptions_rated_hard_are_not_a_divergence(self) -> None:
+        """AC4: a threshold/VO2 session rated Tough is expected, not anomalous."""
+        assert is_significant_divergence(prescribed_zone=4, rpe=8) is False
+        assert is_significant_divergence(prescribed_zone=5, rpe=10) is False
+
+    def test_missing_prescription_never_invents_a_divergence(self) -> None:
+        """AC4 fail-safe: without a prescription there is nothing to diverge from."""
+        assert is_significant_divergence(prescribed_zone=None, rpe=10) is False
+
+    def test_filter_fresh_pending_shares_the_window_with_the_digest(self) -> None:
+        """The digest filter is the nudge filter: stale sessions leave both."""
+        pending = [
+            PendingDebrief(plan_session_key="2026-12-07", session_title="Stale"),
+            PendingDebrief(plan_session_key="2026-12-09", session_title="Boundary"),
+            PendingDebrief(plan_session_key="2026-12-11", session_title="Fresh"),
+        ]
+
+        fresh = filter_fresh_pending(pending, today=self.TODAY, freshness_hours=72)
+
+        assert [item.session_title for item in fresh] == ["Boundary", "Fresh"]
+        # Pure: the caller's list is never mutated (input order preserved).
+        assert [item.session_title for item in pending] == ["Stale", "Boundary", "Fresh"]

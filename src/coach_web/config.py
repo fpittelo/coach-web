@@ -66,9 +66,10 @@ class Settings(BaseSettings):
 
     Unrated sessions older than this are never nudged inline: subjective RPE
     recall decays, so the composer only prompts while memory is reliable.
-    Default 72h (3 days); configurable per lane. Consumed by
-    ``debrief.select_debrief_nudge_payload`` — the coach-prompt digest
-    derivation is unaffected (it is not an inline nudge surface).
+    Default 72h (3 days); configurable per lane. Since #478 ONE filter
+    (``debrief.filter_fresh_pending``) gates BOTH consumers of the pending
+    derivation — the inline nudge selection and the coach-prompt digest — so a
+    stale session can never open the RPE flow from either surface.
     """
 
     LOG_LEVEL: str = "INFO"
