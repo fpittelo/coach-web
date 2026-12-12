@@ -12,7 +12,7 @@ Epic #161 (End-to-End Coaching Lifecycle Management, v0.9) Story 3.x requires th
 
 The conversational surface is a **pull-based chat UI** (server-rendered templates + Alpine.js, SSE streaming, ADR-006): the application only runs when the athlete opens the page in a browser lane on the local workstation (ADR-007 local-first, loopback Docker lanes, n=1 single user). There is no mobile app, no always-on server reachable from outside the workstation, and no audience beyond the single whitelisted athlete.
 
-The completed-session source is Intervals.icu (SSOT), accessed on demand through the `coach-mcp` sidecar via the planned `icu_get_completed_sessions` tool (fpittelo/coach#82 — summary fields only, no health values). Dismissal persistence is provided by MADR-0008's `debrief_dismissal_flags` table (reason bounded to the enum `done` | `not-today` | `injury` per security review F10).
+The completed-session source is Intervals.icu (SSOT), accessed on demand through the `coach-mcp` sidecar via the planned `icu_get_completed_sessions` tool (fpittelo/coach#82 — summary fields only, no health values). Dismissal persistence is provided by MADR-0008's `debrief_dismissal_flags` table (as built in #477: metadata only — the F10 `done` | `not-today` | `injury` reason enum is deferred; see the MADR-0008 "As built" note).
 
 This spike (#164) blocks the Epic-3 greeting story of epic #161. Implementation is out of scope — this record only fixes the decision.
 
@@ -67,7 +67,7 @@ pending → prompted → answered | dismissed → folded-into-weekly-review
 - **`pending`** — session completed on ICU, not yet surfaced to the athlete.
 - **`prompted`** — the coach's greeting has been shown (first message = debrief prompt; banner visible above the composer, #165 component 4).
 - **`answered`** — the athlete replies with the debrief (terminal; feeds Story 3.1/3.2).
-- **`dismissed`** — the athlete dismisses via the banner; a `debrief_dismissal_flags` row is written per MADR-008 (reason ∈ `done` | `not-today` | `injury`, F10).
+- **`dismissed`** — the athlete dismisses via the banner (or Skip all); a `debrief_dismissal_flags` row is written per MADR-008 — as built (#477) the row is metadata-only (`athlete_id`, `plan_session_key`, `dismissed_at`) and the F10 reason enum is deferred (see the MADR-0008 "As built" note).
 - **`folded-into-weekly-review`** — terminal decay state (see staleness rule below).
 
 **Staleness rule (no nagging):** the coach prompts for a `pending`/`prompted` session **the same day it is detected and the next morning only**. If the session is still unanswered after that, it is **folded silently into the weekly review** (weekly_reviews, MADR-0008 C4) — no further greeting, no banner, no re-prompt. A dismissed session is never re-greeted.
@@ -83,7 +83,6 @@ The pending-debrief surfacing above the composer is **bounded and low-noise** �
 - **Budget (max 1):** the inline payload carries at most **one** nudge. `GET /api/debrief/pending` answers the bounded structure `{primary_nudge, remaining_count}` (the unbounded `pending` banner array is retired). The compact quick-rate bar (#478 S3) renders `primary_nudge`; `remaining_count` feeds its `+N older` overflow indicator.
 - **Freshness TTL (default 72h / 3 days):** an unrated session older than the window is **excluded** from inline nudges — subjective RPE recall has decayed, so the prompt would be noise. The window is configured by `DEBRIEF_NUDGE_FRESHNESS_HOURS` (default `72`). Age is measured from the session date's midnight to **today's** midnight (whole days, so a date-only key is never given an invented wall-clock time): at the 72h default the strictly-past pending set keeps **yesterday, D-2 and D-3** and excludes D-4 and older. The coach-prompt digest derivation keeps its own semantics — the TTL applies to the **inline nudge surface** only; the residual risk that the coach can still open an RPE flow on a stale session via `request_rpe` is a known deferral routed to S3 (#478) for triage, not a silent gap.
 - **Ordering rubric:** eligible sessions rank **newest-first** (the most recent memory is the most reliable); two slots on the **same day** rank by planned load (`planned_tss`) descending — a key/intense session outranks a routine endurance one, and a slot without a numeric load ranks last. Note: the endpoint's pending derivation keys candidates by date, so at most one slot per date reaches the selector today — the same-day rule is a documented, unit-tested policy rule, not a live end-to-end path (S2/S3: do not assume one). The load signal is server-side only: `planned_tss` is excluded from the wire payload.
-
 - **No LLM in selection:** the policy is a pure function of (pending candidates, today, the freshness window) — no model call, no I/O. Dismissal persistence remains a separate concern (S2 #477, the sprint's single Alembic migration).
 
 ### Latency budget
@@ -124,6 +123,6 @@ The greeting path is **read-only** (one `icu_get_completed_sessions` GET; no wri
 - Spike #164 (this record): <https://github.com/fpittelo/coach-web/issues/164>
 - #163 — capability audit + PO decisions (greeting pattern, rate budget 5a, compensating controls): <https://github.com/fpittelo/coach-web/issues/163>
 - #165 — UX rich-component contract, component 4 (pending-debrief banner): <https://github.com/fpittelo/coach-web/issues/165>
-- MADR-0008 — persistence + `debrief_dismissal_flags` (reason enum per F10): [docs/adr/0008-persistence-data-classification.md](0008-persistence-data-classification.md)
+- MADR-0008 — persistence + `debrief_dismissal_flags` (as-built #477 schema; F10 reason enum deferred): [docs/adr/0008-persistence-data-classification.md](0008-persistence-data-classification.md)
 - fpittelo/coach#82 — `icu_get_completed_sessions` tool + binding security conditions (read bounding ≤90 days, rate budget): <https://github.com/fpittelo/coach/issues/82>
 - Repo-internal: ADR-006 (visual/streaming contract, docs/architecture.md §9), ADR-007 (local-first topology, docs/architecture.md §10).

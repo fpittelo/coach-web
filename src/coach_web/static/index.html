@@ -933,9 +933,10 @@
                once at init from GET /api/debrief/pending (metadata only: session
                title + key — never notes or RPE, nLPD). role="status" announces
                the reminder once on populate (WCAG 4.1.3). LOG IT prefills the
-               composer (PO Q8 — never auto-send); × dismisses client-only (the
-               reminder reappears on the next page load — acceptable for a
-               passive reminder). -->
+               composer (PO Q8 — never auto-send); × posts the dismissal to
+               POST /api/debrief/nudge/dismiss (#477) so the session never
+               resurfaces on a later load (the local filter keeps the banner
+               responsive; a failed write degrades to the passive posture). -->
           <template x-for="item in pendingDebriefs" :key="item.plan_session_key">
             <p class="pending-banner" role="status">
               <span

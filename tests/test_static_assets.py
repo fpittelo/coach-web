@@ -2277,7 +2277,8 @@ class TestFloatingComposerContract:
         # The only fetch targets are the pre-existing API surface. #363 adds the
         # merged #362 admin settings endpoints the settings modal consumes;
         # #351 adds the merged #349 conversation-memory triple (rehydrate,
-        # archive, purge — no new server surface).
+        # archive, purge — no new server surface); #477 adds the persisted
+        # nudge-dismissal write the existing × button consumes.
         endpoints = set(re.findall(r'fetch\("([^"]+)"', script))
         assert endpoints <= {
             "/api/agent/stream",
@@ -2286,6 +2287,7 @@ class TestFloatingComposerContract:
             "/api/periodization/approve",
             "/api/debrief",
             "/api/debrief/pending",
+            "/api/debrief/nudge/dismiss",
             "/api/objectives",
             "/api/admin/agent-settings",
             "/api/conversation",
@@ -4013,15 +4015,24 @@ class TestDebriefUiContract:
         assert "this.$refs.composer.focus()" in prefill
         assert "this.send()" not in prefill
 
-    def test_pending_banner_dismiss_is_labelled_and_client_only(self) -> None:
-        """The × button carries its aria-label; dismissal clears the local list."""
+    def test_pending_banner_dismiss_persists_server_side(self) -> None:
+        """The × button posts to the dismissal endpoint (#477) and hides locally.
+
+        The optimistic local filter keeps the banner responsive; the
+        server-side write is what makes the dismissal survive a reload
+        (#477 AC1/AC2). A failure keeps the passive posture (no error
+        banner) — the reminder may reappear on the next load.
+        """
         html = self._html()
         banner_at = html.index('class="pending-banner"')
         banner = html[banner_at : html.index("</template>", banner_at)]
 
         assert 'aria-label="Dismiss pending debrief reminder"' in banner
         dismiss = _rule_block(self._script(), "dismissPendingDebrief(key)")
+        assert 'fetch("/api/debrief/nudge/dismiss"' in dismiss
+        assert 'method: "POST"' in dismiss
         assert "this.pendingDebriefs" in dismiss
+        assert "this.errorBanner" not in dismiss
 
     def test_pending_debriefs_state_is_declared(self) -> None:
         """The pendingDebriefs list is declared once in the Alpine state."""

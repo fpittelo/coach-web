@@ -225,6 +225,18 @@ def _stored_rpes(db_path: Path) -> list[int]:
     ]
 
 
+def _dismissal_rows(db_path: Path) -> list[tuple[int, str]]:
+    """Return ``(athlete_id, plan_session_key)`` for every dismissal row (#477)."""
+    with sqlite3.connect(db_path) as conn:
+        return [
+            (int(row[0]), str(row[1]))
+            for row in conn.execute(
+                "SELECT athlete_id, plan_session_key FROM debrief_dismissal_flags "
+                "ORDER BY plan_session_key"
+            ).fetchall()
+        ]
+
+
 class _SystemPromptProbeAgent:
     """Stub agent echoing its system prompt back as token + done events."""
 
@@ -827,6 +839,172 @@ class TestGetPendingDebriefs:
         assert response.json()["primary_nudge"] is not None
 
 
+class TestDebriefNudgeDismissal:
+    """Persisted nudge dismissal & bulk clear (#477 AC1–AC3).
+
+    The × (single dismiss) and Skip all (bulk clear) write metadata-only
+    dismissal rows through the local MADR-008 store — no LLM, no Intervals.icu
+    call, no cipher work. Once written, the pending derivation excludes the
+    sessions on every later query (reload / new app instance = next login).
+    """
+
+    def test_dismiss_persists_server_side_and_suppresses_the_nudge(self, migrated_db: Path) -> None:
+        """AC1/AC2: the × writes a flag row and the nudge is gone afterwards."""
+        key = _seed_fresh_session(migrated_db, days_ago=1)
+        client = TestClient(create_app())
+
+        response = client.post("/api/debrief/nudge/dismiss", json={"plan_session_key": key})
+
+        assert response.status_code == 200
+        assert response.json() == {"status": "dismissed", "dismissed_count": 1}
+        assert _dismissal_rows(migrated_db) == [(DEFAULT_ATHLETE_ID, key)]
+        assert client.get("/api/debrief/pending").json() == {
+            "primary_nudge": None,
+            "remaining_count": 0,
+        }
+
+    def test_dismissal_survives_a_reload_on_a_fresh_app_instance(self, migrated_db: Path) -> None:
+        """AC2: the next login (new app over the same DB) never re-nudges."""
+        key = _seed_fresh_session(migrated_db, days_ago=1)
+        TestClient(create_app()).post("/api/debrief/nudge/dismiss", json={"plan_session_key": key})
+
+        body = TestClient(create_app()).get("/api/debrief/pending").json()
+
+        assert body == {"primary_nudge": None, "remaining_count": 0}
+
+    def test_dismiss_is_idempotent(self, migrated_db: Path) -> None:
+        """A repeated × (double click / retry) writes one row, answers 200."""
+        key = _seed_fresh_session(migrated_db, days_ago=1)
+        client = TestClient(create_app())
+
+        first = client.post("/api/debrief/nudge/dismiss", json={"plan_session_key": key})
+        second = client.post("/api/debrief/nudge/dismiss", json={"plan_session_key": key})
+
+        assert first.json()["dismissed_count"] == 1
+        assert second.status_code == 200
+        assert second.json() == {"status": "dismissed", "dismissed_count": 0}
+        assert _dismissal_rows(migrated_db) == [(DEFAULT_ATHLETE_ID, key)]
+
+    def test_a_single_dismissal_leaves_the_other_fresh_nudges_intact(
+        self, migrated_db: Path
+    ) -> None:
+        """AC1: dismissing the primary promotes the next eligible session."""
+        older = _seed_fresh_session(migrated_db, days_ago=2, session_title="Easy spin")
+        newer = _seed_fresh_session(migrated_db, days_ago=1)
+        client = TestClient(create_app())
+        client.post("/api/debrief/nudge/dismiss", json={"plan_session_key": newer})
+
+        body = client.get("/api/debrief/pending").json()
+
+        assert body["primary_nudge"]["plan_session_key"] == older
+        assert body["remaining_count"] == 0
+
+    def test_skip_all_clears_every_pending_session_in_one_request(self, migrated_db: Path) -> None:
+        """AC3: ONE dismiss-all call persists the whole fresh backlog."""
+        keys = [
+            _seed_fresh_session(migrated_db, days_ago=2, session_title="Easy spin"),
+            _seed_fresh_session(migrated_db, days_ago=1),
+            _seed_fresh_session(migrated_db, days_ago=3, session_title="Endurance 3h"),
+        ]
+        client = TestClient(create_app())
+
+        response = client.post("/api/debrief/nudge/dismiss-all")
+
+        assert response.status_code == 200
+        assert response.json() == {"status": "dismissed", "dismissed_count": 3}
+        assert [key for _, key in _dismissal_rows(migrated_db)] == sorted(keys)
+        assert client.get("/api/debrief/pending").json() == {
+            "primary_nudge": None,
+            "remaining_count": 0,
+        }
+
+    def test_skip_all_with_nothing_pending_is_a_noop(self, migrated_db: Path) -> None:
+        """AC3: no pending session → one 200 and zero rows (idempotent)."""
+        response = TestClient(create_app()).post("/api/debrief/nudge/dismiss-all")
+
+        assert response.status_code == 200
+        assert response.json() == {"status": "dismissed", "dismissed_count": 0}
+        assert _dismissal_rows(migrated_db) == []
+
+    def test_skip_all_covers_the_backlog_beyond_the_freshness_window(
+        self, migrated_db: Path
+    ) -> None:
+        """AC3: "all remaining pending items" is the backlog, not the TTL slice.
+
+        A widening of ``DEBRIEF_NUDGE_FRESHNESS_HOURS`` later must never
+        resurrect a session the athlete already skipped.
+        """
+        fresh = _seed_fresh_session(migrated_db, days_ago=1)
+        stale = _seed_fresh_session(migrated_db, days_ago=6, session_title="Long ride")
+
+        TestClient(create_app()).post("/api/debrief/nudge/dismiss-all")
+
+        assert [key for _, key in _dismissal_rows(migrated_db)] == sorted([fresh, stale])
+
+    def test_dismiss_endpoints_invoke_no_llm(
+        self, migrated_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AC1/AC3: dismissal is a pure local write — no agent, no hub call."""
+
+        def _explode(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("nudge dismissal must not invoke the LLM or the hub")
+
+        first = _seed_fresh_session(migrated_db, days_ago=2, session_title="Easy spin")
+        _seed_fresh_session(migrated_db, days_ago=1)
+        app = create_app()
+        client = TestClient(app)
+        # The S1 review lesson: the endpoints resolve their collaborators from
+        # app.state at request time — patch those seams (plus the module names
+        # for any direct-call regression), so a future implementation that
+        # constructs the agent/hub on this path turns this test red.
+        monkeypatch.setattr(app.state, "agent_factory", _explode)
+        monkeypatch.setattr(app.state, "hub_factory", _explode)
+        monkeypatch.setattr(coach_web.app, "MCPClientHub", _explode)
+        monkeypatch.setattr(coach_web.app, "create_agent", _explode)
+
+        dismissed = client.post("/api/debrief/nudge/dismiss", json={"plan_session_key": first})
+        skipped = client.post("/api/debrief/nudge/dismiss-all")
+
+        assert dismissed.status_code == 200
+        assert skipped.status_code == 200
+
+    @pytest.mark.parametrize(
+        ("path", "payload"),
+        [
+            ("/api/debrief/nudge/dismiss", {"plan_session_key": "2026-10-01"}),
+            ("/api/debrief/nudge/dismiss-all", None),
+        ],
+    )
+    def test_a_persistence_failure_answers_503(
+        self,
+        migrated_db: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        path: str,
+        payload: dict[str, str] | None,
+    ) -> None:
+        """A failed dismissal commit is a 503 with the fixed value-free body."""
+
+        def _explode(*args: Any, **kwargs: Any) -> Any:
+            raise SQLAlchemyError("store unavailable")
+
+        client = TestClient(create_app())
+        monkeypatch.setattr(coach_web.app, "dismiss_debrief_nudges", _explode)
+
+        response = client.post(path, json=payload)
+
+        assert response.status_code == 503
+        assert response.json() == {"detail": "Service temporarily unavailable"}
+
+    def test_dismiss_rejects_a_malformed_session_key(self, migrated_db: Path) -> None:
+        """The key is validated as a real ISO date at the boundary (#142)."""
+        response = TestClient(create_app()).post(
+            "/api/debrief/nudge/dismiss", json={"plan_session_key": "not-a-date"}
+        )
+
+        assert response.status_code == 422
+        assert response.json() == {"detail": GENERIC_422_DETAIL}
+
+
 class TestDebriefAuth:
     """Auth middleware coverage & per-athlete isolation (#189 AC4)."""
 
@@ -857,6 +1035,47 @@ class TestDebriefAuth:
         response = client.get("/api/debrief/pending")
 
         assert response.status_code == 401
+
+    @pytest.mark.parametrize(
+        ("path", "payload"),
+        [
+            ("/api/debrief/nudge/dismiss", {"plan_session_key": "2026-10-06"}),
+            ("/api/debrief/nudge/dismiss-all", None),
+        ],
+    )
+    def test_unauthenticated_dismissal_answers_401(
+        self, monkeypatch, path: str, payload: dict[str, str] | None
+    ) -> None:
+        """#477: both dismissal writes sit behind the whitelist middleware."""
+        client = self._auth_client(monkeypatch, [OWNER_EMAIL])
+
+        response = client.post(path, json=payload)
+
+        assert response.status_code == 401
+
+    def test_athlete_b_cannot_dismiss_athlete_a_pending_nudge(
+        self, migrated_db: Path, monkeypatch
+    ) -> None:
+        """#477 AC4: the dismissal athlete is the cookie's, never the body's.
+
+        The plan draft is shared (single-athlete plan store), so the session
+        is legitimately pending for BOTH whitelisted athletes. B's dismissal
+        must clear only B's nudge — A's remains, and the persisted flag is
+        scoped to B's id.
+        """
+        key = _seed_fresh_session(migrated_db, days_ago=1)
+        client = self._auth_client(monkeypatch, [OWNER_EMAIL, OTHER_EMAIL])
+
+        client.cookies.set(SESSION_COOKIE, self._session_cookie(OTHER_EMAIL))
+        dismissed = client.post("/api/debrief/nudge/dismiss", json={"plan_session_key": key})
+        assert dismissed.status_code == 200
+
+        client.cookies.set(SESSION_COOKIE, self._session_cookie(OWNER_EMAIL))
+        pending = client.get("/api/debrief/pending")
+
+        assert pending.status_code == 200
+        assert pending.json()["primary_nudge"]["plan_session_key"] == key
+        assert _dismissal_rows(migrated_db) == [(athlete_id_from_email(OTHER_EMAIL), key)]
 
     def test_athlete_b_cannot_read_athlete_a_debrief_state(
         self, migrated_db: Path, monkeypatch, encryption_key

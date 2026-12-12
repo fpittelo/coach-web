@@ -95,6 +95,8 @@ from coach_web.db import build_db_engine, build_session_factory
 from coach_web.debrief import (
     DEFAULT_ATHLETE_ID,
     DebriefMirrorOutcome,
+    DebriefNudgeDismissRequest,
+    DebriefNudgeDismissResponse,
     DebriefSaveRequest,
     DebriefSaveResponse,
     PendingDebriefResponse,
@@ -102,6 +104,7 @@ from coach_web.debrief import (
     build_debrief_cipher,
     build_divergence_digest,
     decrypt_rpe,
+    dismiss_debrief_nudges,
     divergence_digest_text,
     list_debrief_rpes,
     list_pending_debriefs,
@@ -314,10 +317,11 @@ def _notify_snapshot_dirty(request: Request) -> None:
     """Schedule the debounced durable checkpoint after a committed write (C5).
 
     One call site per committed mutation family (turns, reset, debriefs,
-    objectives, phases, week drafts, settings). With the snapshot bucket
-    unset the coordinator is disabled and this is a no-op — local lanes are
-    byte-for-byte unchanged (AC4). Never raises: a scheduling failure must
-    not fail the request (the durable store is a checkpoint, MADR-0025 C7).
+    nudge dismissals, objectives, phases, week drafts, settings). With the
+    snapshot bucket unset the coordinator is disabled and this is a no-op —
+    local lanes are byte-for-byte unchanged (AC4). Never raises: a scheduling
+    failure must not fail the request (the durable store is a checkpoint,
+    MADR-0025 C7).
     """
     coordinator = getattr(request.app.state, "snapshot_coordinator", None)
     if coordinator is not None:
@@ -1951,6 +1955,80 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return select_debrief_nudge_payload(
             pending, today=today, freshness_hours=settings.DEBRIEF_NUDGE_FRESHNESS_HOURS
         )
+
+    @application.post(
+        "/api/debrief/nudge/dismiss",
+        response_model=DebriefNudgeDismissResponse,
+        tags=["debrief"],
+    )
+    async def post_debrief_nudge_dismiss_endpoint(
+        request: Request,
+        payload: DebriefNudgeDismissRequest,
+    ) -> DebriefNudgeDismissResponse:
+        """Persist one nudge dismissal — local write, NO LLM (#477 AC1/AC2).
+
+        The inline nudge's ``×`` posts the visible ``plan_session_key``; the
+        dismissal persists in the local MADR-008 store as metadata only
+        (athlete + session key + timestamp — MADR-008 C3) and the pending
+        derivation excludes the session forever after (reload or next
+        login). No cipher, no debrief row, no agent and no Intervals.icu
+        call happen on this path (AC1); an idempotent repeat answers 200 with
+        ``dismissed_count`` 0. A failed commit answers the fixed 503 body
+        (no internals echoed — nLPD).
+        """
+        settings: Settings = request.app.state.settings
+        athlete_id = _athlete_id_for_session(settings, request.cookies.get(SESSION_COOKIE))
+        session_factory = request.app.state.db_session_factory
+        try:
+            async with session_factory() as session:
+                dismissed_count = await dismiss_debrief_nudges(
+                    session,
+                    athlete_id=athlete_id,
+                    plan_session_keys=[payload.plan_session_key],
+                )
+        except (OSError, SQLAlchemyError) as exc:
+            logger.warning("Nudge dismissal failed (%s)", type(exc).__name__)
+            raise HTTPException(status_code=503, detail=GENERIC_PERSISTENCE_DETAIL) from exc
+        if dismissed_count:
+            _notify_snapshot_dirty(request)
+        return DebriefNudgeDismissResponse(status="dismissed", dismissed_count=dismissed_count)
+
+    @application.post(
+        "/api/debrief/nudge/dismiss-all",
+        response_model=DebriefNudgeDismissResponse,
+        tags=["debrief"],
+    )
+    async def post_debrief_nudge_dismiss_all_endpoint(
+        request: Request,
+    ) -> DebriefNudgeDismissResponse:
+        """Persist dismissal for the whole pending backlog in ONE request (#477 AC3).
+
+        The **Skip all** overflow action sends no key set: the bounded nudge
+        payload only exposes the primary nudge, so the endpoint derives the
+        pending sessions server-side (``list_pending_debriefs`` — every
+        completed unrated, undebriefed, undismissed session, the TTL slice
+        included) and writes all flags in one transaction. Same posture as
+        the single dismissal: metadata only, no cipher, no debrief row, no
+        LLM (AC1); nothing pending is a 200 no-op.
+        """
+        settings: Settings = request.app.state.settings
+        athlete_id = _athlete_id_for_session(settings, request.cookies.get(SESSION_COOKIE))
+        session_factory = request.app.state.db_session_factory
+        today = date.today()
+        try:
+            async with session_factory() as session:
+                pending = await list_pending_debriefs(session, athlete_id=athlete_id, today=today)
+                dismissed_count = await dismiss_debrief_nudges(
+                    session,
+                    athlete_id=athlete_id,
+                    plan_session_keys=[item.plan_session_key for item in pending],
+                )
+        except (OSError, SQLAlchemyError) as exc:
+            logger.warning("Nudge bulk dismissal failed (%s)", type(exc).__name__)
+            raise HTTPException(status_code=503, detail=GENERIC_PERSISTENCE_DETAIL) from exc
+        if dismissed_count:
+            _notify_snapshot_dirty(request)
+        return DebriefNudgeDismissResponse(status="dismissed", dismissed_count=dismissed_count)
 
     @application.get(
         "/api/admin/agent-settings",

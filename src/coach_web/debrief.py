@@ -16,15 +16,22 @@ maps to the fixed 503 ``{code, message}`` vocabulary — there is NO plaintext
 fallback code path: the notes are encrypted here or not persisted at all.
 
 Proactivity posture (MADR-0010): the pending derivation is a pure function of
-(approved plan drafts, today, the athlete's debrief rows) — completed
-(strictly past) non-rest day slots of approved drafts without a debrief row
-for THIS athlete. The coach digest injects the pending list (metadata only:
-date + title) into the system prompt so the coach opens the debrief flow with
-the ``request_rpe`` tool; the inline composer nudge renders from the same
+(approved plan drafts, today, the athlete's debrief rows, the athlete's
+dismissal flags) — completed (strictly past) non-rest day slots of approved
+drafts without a debrief row for THIS athlete AND without a persisted
+dismissal flag (#477). The coach digest injects the pending list (metadata
+only: date + title) into the system prompt so the coach opens the debrief flow
+with the ``request_rpe`` tool; the inline composer nudge renders from the same
 derivation through the BOUNDED selection policy of #476
 (:func:`select_debrief_nudge_payload`): at most one fresh, highest-priority
 nudge plus a remainder count — never an unbounded banner array, and never an
 LLM call.
+
+Dismissal (#477): the athlete's explicit "do not nudge this session again"
+decision persists in ``debrief_dismissal_flags`` — metadata only (athlete,
+planned-session key, timestamp; MADR-008 C3), idempotent per (athlete,
+session). A dismissal is NOT a debrief: the adherence metric and the
+divergence digest keep consuming only real ``debriefs`` rows.
 
 Per-athlete isolation (#189 AC4): every query is scoped by ``athlete_id`` —
 derived from the authenticated session email (auth-enabled lanes) or the
@@ -49,6 +56,7 @@ from typing import Literal
 from cryptography.fernet import Fernet, InvalidToken
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import CheckConstraint, Float, Integer, Text, UniqueConstraint, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -201,9 +209,10 @@ class PendingDebrief(BaseModel):
 
     Metadata only (MADR-0010 privacy posture): date, title and the PLANNED
     load of the draft slot — never telemetry, never another athlete's debrief
-    content, never notes or RPE. The planned load (``planned_tss``) is the
-    same C3 workout metadata the briefing card already exposes; it is the
-    same-day priority signal of the nudge ordering rubric (#476 AC3).
+    content, never notes or RPE. The planned load (``planned_tss``) is C3
+    workout metadata consumed SERVER-SIDE only as the same-day priority
+    signal of the nudge ordering rubric (#476 AC3) — it is excluded from the
+    wire payload.
     """
 
     plan_session_key: str = Field(..., description="The session's ISO date (YYYY-MM-DD)")
@@ -237,6 +246,42 @@ class PendingDebriefResponse(BaseModel):
         default=0,
         ge=0,
         description="Eligible unrated sessions beyond the primary nudge.",
+    )
+
+
+class DebriefNudgeDismissRequest(BaseModel):
+    """Payload for ``POST /api/debrief/nudge/dismiss`` (#477 AC1).
+
+    One planned-session key — the dismissed nudge's ``plan_session_key``.
+    The key is validated as a real ISO calendar date (the shared rule); the
+    write itself is idempotent and scoped to the requesting athlete.
+    """
+
+    plan_session_key: str = Field(
+        ...,
+        description="Planned-session key of the dismissed nudge (YYYY-MM-DD)",
+    )
+
+    @field_validator("plan_session_key")
+    @classmethod
+    def _validate_plan_session_key(cls, value: str) -> str:
+        """Validate the key as a real ISO calendar date (shared rule)."""
+        return validate_iso_date(value) or value
+
+
+class DebriefNudgeDismissResponse(BaseModel):
+    """Response payload for the dismissal endpoints (#477 AC1/AC3).
+
+    ``dismissed_count`` is the number of NEW dismissal rows this call wrote
+    (0 for an idempotent repeat or an empty Skip-all set) — metadata only,
+    no session titles are echoed.
+    """
+
+    status: Literal["dismissed"] = Field(..., description="Fixed confirmation status")
+    dismissed_count: int = Field(
+        ...,
+        ge=0,
+        description="Newly persisted dismissal rows (idempotent repeats count 0).",
     )
 
 
@@ -288,6 +333,35 @@ class DebriefRow(Base):
     notes_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[str] = mapped_column(Text, nullable=False)
     updated_at: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+class DebriefDismissalRow(Base):
+    """ORM model for ``debrief_dismissal_flags`` (#477, MADR-0010).
+
+    The persisted "do not nudge this session again" decision — METADATA
+    ONLY (MADR-008 C3): athlete, planned-session key and the dismissal
+    timestamp. No RPE, notes or wellness value has a column here; the C2
+    health content stays in :class:`DebriefRow`. A dismissal is NOT a
+    debrief — adherence and divergence keep consuming real ``debriefs``
+    rows only. The UNIQUE (athlete_id, plan_session_key) pair makes the
+    write idempotent; migration 0010 declares the same constraint (keep the
+    two in sync).
+    """
+
+    __tablename__ = "debrief_dismissal_flags"
+
+    __table_args__ = (
+        UniqueConstraint(
+            "athlete_id",
+            "plan_session_key",
+            name="uq_debrief_dismissal_athlete_session",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
+    athlete_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    plan_session_key: Mapped[str] = mapped_column(Text, nullable=False)
+    dismissed_at: Mapped[str] = mapped_column(Text, nullable=False)
 
 
 class WeekAdherenceRow(Base):
@@ -496,12 +570,15 @@ async def list_pending_debriefs(
     athlete_id: int,
     today: date,
 ) -> list[PendingDebrief]:
-    """Derive the athlete's pending debriefs (#189 AC3, MADR-0010).
+    """Derive the athlete's pending debriefs (#189 AC3, MADR-0010, #477).
 
     Pending = day slots of APPROVED plan drafts strictly before ``today``
     (the local proxy for "completed" — the ICU completion marking arrives
-    with Story 3.2) that have no debrief row for THIS athlete. Ordered
-    oldest first; ``today`` is injected so callers own the clock boundary.
+    with Story 3.2) that have no debrief row for THIS athlete AND no
+    persisted dismissal flag for THIS athlete (#477 AC2) — a dismissed
+    session never resurfaces as a nudge, on any later reload or login.
+    Ordered oldest first; ``today`` is injected so callers own the clock
+    boundary.
     """
     result = await session.execute(
         select(PlanDraftRow).where(PlanDraftRow.status == "approved").order_by(PlanDraftRow.id)
@@ -519,9 +596,68 @@ async def list_pending_debriefs(
         select(DebriefRow.plan_session_key).where(DebriefRow.athlete_id == athlete_id)
     )
     done_keys = {key for (key,) in debriefed.all()}
-    pending = [candidate for candidate in completed if candidate.plan_session_key not in done_keys]
+    dismissed = await session.execute(
+        select(DebriefDismissalRow.plan_session_key).where(
+            DebriefDismissalRow.athlete_id == athlete_id
+        )
+    )
+    dismissed_keys = {key for (key,) in dismissed.all()}
+    pending = [
+        candidate
+        for candidate in completed
+        if candidate.plan_session_key not in done_keys
+        and candidate.plan_session_key not in dismissed_keys
+    ]
     pending.sort(key=lambda item: item.plan_session_key)
     return pending
+
+
+async def dismiss_debrief_nudges(
+    session: AsyncSession,
+    *,
+    athlete_id: int,
+    plan_session_keys: Sequence[str],
+) -> int:
+    """Persist dismissal flags for the given session keys (#477 AC1/AC3).
+
+    One statement, one row per (athlete, session): a single atomic
+    conflict-tolerant insert (SQLite ``ON CONFLICT DO NOTHING`` on the
+    UNIQUE ``(athlete_id, plan_session_key)`` pair). A repeated dismissal —
+    or the loser of a concurrent double-click race — is an idempotent no-op
+    rather than an ``IntegrityError`` (no spurious 503), and ``RETURNING``
+    reports exactly the NEWLY written keys. Returns that count (0 when every
+    key was already dismissed, or the set is empty). The write is metadata
+    only: no cipher is involved and no ``debriefs`` row is ever created — a
+    dismissed session stays unrated.
+
+    Callers own the key set: ``POST /api/debrief/nudge/dismiss`` passes the
+    one visible ``plan_session_key``; ``.../dismiss-all`` passes the whole
+    pending backlog (derived server-side — never client-supplied, since the
+    bounded payload only exposes the primary nudge).
+    """
+    keys = sorted(set(plan_session_keys))
+    if not keys:
+        return 0
+    now = _utc_now_iso()
+    statement = (
+        sqlite_insert(DebriefDismissalRow)
+        .values(
+            [
+                {
+                    "athlete_id": athlete_id,
+                    "plan_session_key": key,
+                    "dismissed_at": now,
+                }
+                for key in keys
+            ]
+        )
+        .on_conflict_do_nothing(index_elements=["athlete_id", "plan_session_key"])
+        .returning(DebriefDismissalRow.plan_session_key)
+    )
+    result = await session.execute(statement)
+    written = list(result.scalars().all())
+    await session.commit()
+    return len(written)
 
 
 # ---------------------------------------------------------------------------
