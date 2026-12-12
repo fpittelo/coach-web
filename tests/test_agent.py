@@ -146,6 +146,10 @@ class RaisingStreamer(FakeStreamer):
         return _generate()
 
 
+LOOP_TOOL = "coach-mcp__intervals_get_wellness"
+"""An allow-listed coach-mcp read used by the generic loop-mechanics tests."""
+
+
 class FakeHub:
     """In-memory stand-in for MCPClientHub."""
 
@@ -565,8 +569,13 @@ class TestCoachAgentLoop:
                 [
                     _chunk(
                         tool_calls=[
-                            _tool_call_delta(0, call_id="a", name="t1", arguments="{}"),
-                            _tool_call_delta(1, call_id="b", name="t2", arguments="{}"),
+                            _tool_call_delta(0, call_id="a", name=LOOP_TOOL, arguments="{}"),
+                            _tool_call_delta(
+                                1,
+                                call_id="b",
+                                name="coach-mcp__intervals_list_events",
+                                arguments="{}",
+                            ),
                         ],
                         finish_reason="tool_calls",
                     )
@@ -574,12 +583,12 @@ class TestCoachAgentLoop:
                 [_chunk(content="done"), _chunk(finish_reason="stop")],
             ]
         )
-        hub = FakeHub(results={"t1": "1", "t2": "2"})
+        hub = FakeHub(results={LOOP_TOOL: "1", "coach-mcp__intervals_list_events": "2"})
         agent = CoachAgent(streamer, hub)
 
         await _collect(agent, "go")
 
-        assert hub.calls == [("t1", {}), ("t2", {})]
+        assert hub.calls == [(LOOP_TOOL, {}), ("coach-mcp__intervals_list_events", {})]
 
     async def test_reasoning_deltas_become_thought_events(self) -> None:
         """Reasoning content is streamed as thought events."""
@@ -615,7 +624,7 @@ class TestCoachAgentLoop:
         looping = [
             [
                 _chunk(
-                    tool_calls=[_tool_call_delta(0, call_id="x", name="t", arguments="{}")],
+                    tool_calls=[_tool_call_delta(0, call_id="x", name=LOOP_TOOL, arguments="{}")],
                     finish_reason="tool_calls",
                 )
             ]
@@ -840,14 +849,14 @@ class TestCoachAgentPlanProposal:
         coach can also propose the season phase plan).
         """
         streamer = FakeStreamer([[_chunk(content="ok"), _chunk(finish_reason="stop")]])
-        hub = FakeHub(tools=[{"type": "function", "function": {"name": "mcp_tool"}}])
+        hub = FakeHub(tools=[_hub_schema("intervals_get_wellness")])
         agent = CoachAgent(streamer, hub)
 
         await _collect(agent, "hi")
 
         names = [tool["function"]["name"] for tool in streamer.requests[0]["tools"]]
         assert names == [
-            "mcp_tool",
+            "coach-mcp__intervals_get_wellness",
             PROPOSE_PLAN_TOOL,
             PROPOSE_WEEK_PLAN_TOOL,
             PROPOSE_PERIODIZATION_TOOL,
@@ -905,9 +914,8 @@ FROZEN_COACH_MCP_READ_TOOLS: frozenset[str] = frozenset(
 
 
 def _hub_schema(raw_name: str) -> dict[str, Any]:
-    """Build a hub tool schema for a namespaced coach-mcp/github-mcp tool."""
-    server = "github-mcp" if raw_name.startswith("gh_") else "coach-mcp"
-    return {"type": "function", "function": {"name": f"{server}__{raw_name}"}}
+    """Build a hub tool schema for a namespaced coach-mcp tool."""
+    return {"type": "function", "function": {"name": f"coach-mcp__{raw_name}"}}
 
 
 class TestModelToolsetFilter:
@@ -966,8 +974,8 @@ class TestModelToolsetFilter:
         names = {schema["function"]["name"] for schema in filtered}
         assert names == {f"coach-mcp__{name}" for name in FROZEN_COACH_MCP_READ_TOOLS}
 
-    def test_filter_passes_github_mcp_tools_through(self) -> None:
-        """github-mcp tools are unaffected (plan-persistence flow, #248)."""
+    def test_filter_drops_foreign_server_schemas(self) -> None:
+        """#442 C6: a foreign server's schemas are dropped, never passed through."""
         catalogue = [
             {"type": "function", "function": {"name": "github-mcp__create_or_update_file"}},
             {"type": "function", "function": {"name": "github-mcp__list_issues"}},
@@ -975,9 +983,17 @@ class TestModelToolsetFilter:
 
         filtered = filter_model_tools(catalogue)
 
+        assert filtered == []
+
+    def test_filter_drops_schemas_without_a_server_namespace(self) -> None:
+        """#442 C6: a schema without ``__`` has no server and is dropped."""
+        catalogue = [_hub_schema("intervals_get_event")]
+        catalogue.append({"type": "function", "function": {"name": "intervals_get_event"}})
+
+        filtered = filter_model_tools(catalogue)
+
         assert [schema["function"]["name"] for schema in filtered] == [
-            "github-mcp__create_or_update_file",
-            "github-mcp__list_issues",
+            "coach-mcp__intervals_get_event"
         ]
 
     def test_filter_is_an_allow_list_unknown_coach_mcp_tools_are_dropped(self) -> None:
@@ -1068,7 +1084,9 @@ class TestAgentDefensiveBranches:
             [
                 [
                     _chunk(
-                        tool_calls=[_tool_call_delta(0, call_id="c1", name="t", arguments="{bad")],
+                        tool_calls=[
+                            _tool_call_delta(0, call_id="c1", name=LOOP_TOOL, arguments="{bad")
+                        ],
                         finish_reason="tool_calls",
                     )
                 ],
@@ -1080,7 +1098,7 @@ class TestAgentDefensiveBranches:
 
         await _collect(agent, "go")
 
-        assert hub.calls == [("t", {})]
+        assert hub.calls == [(LOOP_TOOL, {})]
 
     async def test_hub_connection_failure_closes_resources(self) -> None:
         """A failed hub connection tears down both the hub and the streamer."""
@@ -1240,7 +1258,7 @@ class TestToolIterationHeadroom:
         """AC3 (#472): one tools=None wrap-up pass replaces the hard error."""
         looping = [
             _chunk(
-                tool_calls=[_tool_call_delta(0, call_id="x", name="t", arguments="{}")],
+                tool_calls=[_tool_call_delta(0, call_id="x", name=LOOP_TOOL, arguments="{}")],
                 finish_reason="tool_calls",
             )
         ]
@@ -1281,7 +1299,7 @@ class TestToolIterationHeadroom:
         """AC4 (#472): a failing wrap-up surfaces the error and an empty done."""
         looping = [
             _chunk(
-                tool_calls=[_tool_call_delta(0, call_id="x", name="t", arguments="{}")],
+                tool_calls=[_tool_call_delta(0, call_id="x", name=LOOP_TOOL, arguments="{}")],
                 finish_reason="tool_calls",
             )
         ]
@@ -1301,13 +1319,13 @@ class TestToolIterationHeadroom:
         """AC4 (#472): a tools=None completion that calls a tool is never executed."""
         looping = [
             _chunk(
-                tool_calls=[_tool_call_delta(0, call_id="x", name="t", arguments="{}")],
+                tool_calls=[_tool_call_delta(0, call_id="x", name=LOOP_TOOL, arguments="{}")],
                 finish_reason="tool_calls",
             )
         ]
         runaway = [
             _chunk(
-                tool_calls=[_tool_call_delta(0, call_id="y", name="t", arguments="{}")],
+                tool_calls=[_tool_call_delta(0, call_id="y", name=LOOP_TOOL, arguments="{}")],
                 finish_reason="tool_calls",
             )
         ]
@@ -1327,7 +1345,7 @@ class TestToolIterationHeadroom:
         """AC4 (#472): whitespace-only wrap-up text is a failed synthesis."""
         looping = [
             _chunk(
-                tool_calls=[_tool_call_delta(0, call_id="x", name="t", arguments="{}")],
+                tool_calls=[_tool_call_delta(0, call_id="x", name=LOOP_TOOL, arguments="{}")],
                 finish_reason="tool_calls",
             )
         ]
@@ -2237,13 +2255,14 @@ def _tool_streamer(
 
 
 class TestDispatchAllowListEnforcement:
-    """The dispatch boundary re-checks the coach-mcp read allow-list (#252).
+    """The dispatch boundary re-checks the coach-mcp allow-list (#252, #442 C6).
 
     The #248 filter hides coach-mcp writes from the advertised toolset, but
     the dispatch path resolves whatever name the model emits. These contract
-    tests pin the refusal: a write call (namespaced or raw) is refused with a
-    structured error before the hub is ever called, while reads, github-mcp
-    tools and the synthetic proposal tools pass through untouched.
+    tests pin the #442 C6 inverted, fail-closed predicate: a call is refused
+    before the hub unless it is ``coach-mcp__<tool>`` with the tool on the
+    allow-list, while the synthetic proposal tools (exact-equality dispatch
+    BEFORE the refusal) stay unaffected.
     """
 
     async def test_namespaced_write_is_refused_before_the_hub(self) -> None:
@@ -2300,14 +2319,27 @@ class TestDispatchAllowListEnforcement:
             assert hub.calls == [], raw
 
     def test_event_write_tools_are_on_the_allow_list(self) -> None:
-        """The three event writes pass the allow-list guard (guards run later)."""
-        catalogue = [_hub_schema(name) for name in COACH_MCP_EVENT_WRITE_TOOLS]
+        """The three event writes pass the namespaced allow-list guard."""
         for raw in sorted(COACH_MCP_EVENT_WRITE_TOOLS):
-            assert _dispatch_allow_list_refusal(f"coach-mcp__{raw}", catalogue) is None, raw
-            assert _dispatch_allow_list_refusal(raw, catalogue) is None, raw
+            assert _dispatch_allow_list_refusal(f"coach-mcp__{raw}") is None, raw
+
+    def test_foreign_server_namespaced_tool_is_refused(self) -> None:
+        """#442 C6: a name from any other server is refused before the hub."""
+        refusal = _dispatch_allow_list_refusal("github-mcp__create_or_update_file")
+
+        assert refusal is not None
+        assert "not available" in json.loads(refusal)["error"]
+
+    def test_raw_name_without_a_server_is_refused_even_when_allow_listed(self) -> None:
+        """#442 C6: no raw-name resolution remains — a name without ``__`` is refused."""
+        for raw in ("intervals_get_event", "intervals_create_event"):
+            refusal = _dispatch_allow_list_refusal(raw)
+
+            assert refusal is not None, raw
+            assert "not available" in json.loads(refusal)["error"], raw
 
     async def test_raw_write_name_is_refused_before_the_hub(self) -> None:
-        """A raw write name resolvable through the hub catalogue is refused."""
+        """#442 C6: a raw write name (no server half) is refused at dispatch."""
         namespaced = "coach-mcp__icu_batch_create_events"
         streamer = _tool_streamer([("icu_batch_create_events", {})])
         hub = FakeHub(
@@ -2351,8 +2383,8 @@ class TestDispatchAllowListEnforcement:
         result = next(e for e in events if e.type == "tool_result")
         assert result.data["result"] == '{"tsb": 5}'
 
-    async def test_raw_read_name_still_executes(self) -> None:
-        """A raw read name resolves and executes as before."""
+    async def test_raw_read_name_is_refused_at_dispatch(self) -> None:
+        """#442 C6: a raw read name has no server half and is refused."""
         namespaced = "coach-mcp__intervals_get_readiness_dashboard"
         streamer = _tool_streamer([("intervals_get_readiness_dashboard", {})])
         hub = FakeHub(
@@ -2363,12 +2395,14 @@ class TestDispatchAllowListEnforcement:
 
         events = await _collect(agent, "Readiness?")
 
-        assert hub.calls == [("intervals_get_readiness_dashboard", {})]
+        assert hub.calls == []
         result = next(e for e in events if e.type == "tool_result")
-        assert result.data["result"] == '{"tsb": 5}'
+        assert json.loads(result.data["result"]) == {
+            "error": "Tool 'intervals_get_readiness_dashboard' is not available"
+        }
 
-    async def test_github_mcp_namespaced_tool_is_unaffected(self) -> None:
-        """github-mcp tools execute as before (plan-persistence flow)."""
+    async def test_foreign_server_namespaced_tool_is_refused_before_the_hub(self) -> None:
+        """#442 C6: a github-mcp tool call is refused, never executed."""
         tool_name = "github-mcp__create_or_update_file"
         streamer = _tool_streamer([(tool_name, {})])
         hub = FakeHub(
@@ -2379,25 +2413,46 @@ class TestDispatchAllowListEnforcement:
 
         events = await _collect(agent, "Save the plan")
 
-        assert hub.calls == [(tool_name, {})]
+        assert hub.calls == []
         result = next(e for e in events if e.type == "tool_result")
-        assert result.data["result"] == '{"commit": "abc"}'
+        assert json.loads(result.data["result"]) == {
+            "error": "Tool 'github-mcp__create_or_update_file' is not available"
+        }
 
-    async def test_raw_github_mcp_name_is_unaffected(self) -> None:
-        """A raw github-mcp name passes the guard and executes."""
-        namespaced = "github-mcp__create_or_update_file"
+    async def test_raw_foreign_name_is_refused_before_the_hub(self) -> None:
+        """#442 C6: a raw name has no server half and is refused at dispatch."""
         streamer = _tool_streamer([("create_or_update_file", {})])
         hub = FakeHub(
-            tools=[{"type": "function", "function": {"name": namespaced}}],
+            tools=[
+                {
+                    "type": "function",
+                    "function": {"name": "github-mcp__create_or_update_file"},
+                }
+            ],
             results={"create_or_update_file": '{"commit": "abc"}'},
         )
         agent = CoachAgent(streamer, hub)
 
         events = await _collect(agent, "Save the plan")
 
-        assert hub.calls == [("create_or_update_file", {})]
+        assert hub.calls == []
         result = next(e for e in events if e.type == "tool_result")
-        assert result.data["result"] == '{"commit": "abc"}'
+        assert json.loads(result.data["result"]) == {
+            "error": "Tool 'create_or_update_file' is not available"
+        }
+
+    async def test_synthetic_tool_has_no_namespaced_exemption(self) -> None:
+        """#442 C6: a synthetic name behind a namespace is refused (no exemption)."""
+        tool_name = "coach-mcp__propose_plan"
+        streamer = _tool_streamer([(tool_name, {})])
+        hub = FakeHub(tools=[{"type": "function", "function": {"name": tool_name}}])
+        agent = CoachAgent(streamer, hub)
+
+        events = await _collect(agent, "Plan my week")
+
+        assert hub.calls == []
+        result = next(e for e in events if e.type == "tool_result")
+        assert "not available" in result.data["result"]
 
     async def test_proposal_tools_are_unaffected(self) -> None:
         """The synthetic proposal tools never touch the dispatch guard."""
@@ -3070,15 +3125,15 @@ class TestCoachAgentWeekAnalysis:
         assert events[-1].type == "done"
 
     async def test_non_icu_tools_are_never_budget_charged(self) -> None:
-        """GitHub tools and synthetic tools stay outside the ICU budget."""
-        github_tool = "github-mcp__create_issue"
+        """Allow-listed non-ICU tools stay outside the ICU budget."""
+        non_icu_tool = "coach-mcp__intervals_get_wellness"
         streamer = _tool_streamer(
-            [(github_tool, {}), (github_tool, {}), (github_tool, {})],
+            [(non_icu_tool, {}), (non_icu_tool, {}), (non_icu_tool, {})],
         )
-        hub = FakeHub(results={github_tool: "{}"})
+        hub = FakeHub(results={non_icu_tool: "{}"})
         agent = CoachAgent(streamer, hub)
 
-        events = await _collect(agent, "File an issue")
+        events = await _collect(agent, "Read my wellness")
 
         assert len(hub.calls) == 3
         results = [e.data["result"] for e in events if e.type == "tool_result"]
@@ -3479,7 +3534,7 @@ class TestQuickReplySuggestions:
         looping = [
             [
                 _chunk(
-                    tool_calls=[_tool_call_delta(0, call_id="x", name="t", arguments="{}")],
+                    tool_calls=[_tool_call_delta(0, call_id="x", name=LOOP_TOOL, arguments="{}")],
                     finish_reason="tool_calls",
                 )
             ]

@@ -18,9 +18,6 @@ class TestSettings:
         settings = get_settings()
 
         assert settings.COACH_MCP_URL == "http://coach-mcp:8000/sse"
-        assert settings.GITHUB_MCP_URL == "http://github-mcp:8001/"
-        assert settings.GITHUB_TOKEN == ""
-        assert settings.GITHUB_REPO == "fpittelo/coach"
         assert settings.CACHE_TTL_SECONDS == 60
         assert settings.LOG_LEVEL == "INFO"
         assert settings.APP_HOST == "0.0.0.0"  # noqa: S104
@@ -32,6 +29,25 @@ class TestSettings:
         get_settings.cache_clear()
 
         assert get_settings().service_name == "coach-web"
+
+    def test_retired_github_settings_are_absent_and_ignored(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#442: the five GITHUB_* fields are gone; legacy env is absorbed.
+
+        ``extra="ignore"`` is the ratified transition mechanism (MADR-0033):
+        leftover compose env lines from the 3-container topology must never
+        boot-fail the app, but the settings no longer carry them either.
+        """
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_legacy")
+        monkeypatch.setenv("GITHUB_REPO", "fpittelo/coach")
+        monkeypatch.setenv("GITHUB_MCP_URL", "http://github-mcp:8001/")
+
+        settings = Settings()
+
+        assert not hasattr(settings, "GITHUB_TOKEN")
+        assert not hasattr(settings, "GITHUB_REPO")
+        assert not hasattr(settings, "GITHUB_MCP_URL")
 
     def test_agent_iteration_headroom_default_is_twenty(self) -> None:
         """AC1 (#472): the tool-iteration cap defaults to 20, not 8."""
@@ -52,8 +68,6 @@ class TestSettings:
     def test_env_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Environment variables override defaults."""
         monkeypatch.setenv("COACH_MCP_URL", "http://override.local/mcp")
-        monkeypatch.setenv("GITHUB_TOKEN", "ghp_override")
-        monkeypatch.setenv("GITHUB_REPO", "other/repo")
         monkeypatch.setenv("CACHE_TTL_SECONDS", "120")
         monkeypatch.setenv("LOG_LEVEL", "DEBUG")
         monkeypatch.setenv("APP_HOST", "127.0.0.1")
@@ -64,8 +78,6 @@ class TestSettings:
         settings = get_settings()
 
         assert settings.COACH_MCP_URL == "http://override.local/mcp"
-        assert settings.GITHUB_TOKEN == "ghp_override"  # noqa: S105
-        assert settings.GITHUB_REPO == "other/repo"
         assert settings.CACHE_TTL_SECONDS == 120
         assert settings.LOG_LEVEL == "DEBUG"
         assert settings.APP_HOST == "127.0.0.1"

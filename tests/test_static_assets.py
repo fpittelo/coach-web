@@ -1716,6 +1716,20 @@ class TestInlinePlanCardContract:
 
     # --- AC2: approve/reject end-to-end contract preserved ----------------------
 
+    def test_approval_messages_reflect_the_single_intervals_effect(self) -> None:
+        """#442: no GitHub push remains — the else branch means the approval failed.
+
+        The plan approval is a single Intervals.icu scheduling step
+        (MADR-0033), so emitted statuses are ``approved | failed``: the former
+        "partially pushed" copy would misdescribe a failed scheduling call.
+        """
+        approve = _rule_block(self._script(), "approvePlan()")
+
+        assert "Scheduling plan…" in approve
+        assert "Plan approved and scheduled." in approve
+        assert "Plan approval failed. Review the server logs." in approve
+        assert "pushed" not in approve
+
     def test_approve_post_contract_is_unchanged(self) -> None:
         """AC2: approve posts the exact PlanProposal JSON wrapper (#82)."""
         script = self._script()
@@ -4444,8 +4458,8 @@ class TestSvgStepProfileContract:
 
         target = _rule_block(self._script(), "stepTargetText(step)")
         assert target, "stepTargetText(step) helper must exist"
-        # Mirrors the server's plan_approval._format_target vocabulary:
-        # watts preferred, with the % of FTP alongside when both are present.
+        # Display vocabulary shaped by the retired server-side markdown
+        # renderer (#235): watts preferred, % of FTP alongside when both exist.
         assert '" W ("' in target
         assert '" W"' in target
         assert '"%"' in target

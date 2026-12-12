@@ -1,13 +1,17 @@
 """Tests for coach_web.plan_approval — approval orchestration and HTTP endpoint.
 
-The approval flow performs two side effects: it schedules an Intervals.icu event
-through ``coach-mcp`` and commits a Markdown plan file to ``fpittelo/coach``
-through ``github-mcp``. Every test is hermetic: the MCP hub is replaced by an
-in-memory fake, so no network call is ever made.
+Approving a plan proposal performs ONE side effect: it schedules the structured
+workout on Intervals.icu through ``coach-mcp`` (MADR-0033 — the GitHub plan
+storage coupling and its ``github-mcp`` commit step are retired). Every test is
+hermetic: the MCP hub is replaced by an in-memory fake, so no network call is
+ever made. The C1 structured approval log line (metadata only) is pinned here
+together with a prose-absence regression.
 """
 
 import json
-from typing import Any
+import logging
+import re
+from typing import Any, get_args
 
 import pytest
 from fastapi.testclient import TestClient
@@ -16,16 +20,22 @@ from pydantic import ValidationError
 from coach_web.app import create_app
 from coach_web.config import Settings
 from coach_web.mcp_hub import MCPHubError
-from coach_web.models import PlanApprovalRequest, PlanProposal
+from coach_web.models import (
+    ApprovalStepResult,
+    PlanApprovalRequest,
+    PlanApprovalResponse,
+    PlanProposal,
+)
 from coach_web.plan_approval import (
     COACH_CREATE_EVENT_TOOL,
-    GITHUB_COMMIT_FILE_TOOL,
     approve_plan,
     build_event_arguments,
-    build_plan_markdown,
     build_workout_doc,
     resolve_plan_date,
 )
+
+APPROVAL_LOGGER = "coach_web.plan_approval"
+"""The dedicated approval-log logger (C1)."""
 
 # ---------------------------------------------------------------------------
 # Test doubles
@@ -154,64 +164,6 @@ class TestBuildWorkoutDoc:
 
 
 # ---------------------------------------------------------------------------
-# Markdown rendering
-# ---------------------------------------------------------------------------
-
-
-class TestBuildPlanMarkdown:
-    """Markdown plan document generation."""
-
-    def test_contains_header_metadata_and_intervals(self) -> None:
-        """The document carries the title, week, date, summary and interval table."""
-        markdown = build_plan_markdown(_plan(), "2026-09-21")
-
-        assert markdown.startswith("# Threshold Builder")
-        assert "**Week:** 2026-W38" in markdown
-        assert "**Date:** 2026-09-21" in markdown
-        assert "**Duration:** 51m" in markdown
-        assert "Three by twelve minutes at threshold." in markdown
-        assert "Raise FTP ahead of the build block." in markdown
-        assert "| Warm-up | 15m | 150 W (60%) | 90 rpm |" in markdown
-        assert "| Threshold | 36m | 245 W (98%) | 88 rpm |" in markdown
-
-    def test_omits_rationale_section_when_absent(self) -> None:
-        """A proposal without rationale omits the rationale section."""
-        markdown = build_plan_markdown(_plan(rationale=None), "2026-09-21")
-
-        assert "## Rationale" not in markdown
-
-    def test_omits_intervals_section_when_no_steps(self) -> None:
-        """A proposal without steps omits the interval table."""
-        markdown = build_plan_markdown(_plan(steps=[]), "2026-09-21")
-
-        assert "## Intervals" not in markdown
-
-    def test_renders_watts_without_percentage(self) -> None:
-        """A step with only explicit watts renders the wattage alone."""
-        plan = _plan(steps=[{"label": "Sprint", "duration_minutes": 1, "target_power_watts": 600}])
-
-        markdown = build_plan_markdown(plan, "2026-09-21")
-
-        assert "| Sprint | 1m | 600 W | — |" in markdown
-
-    def test_renders_percentage_only_target(self) -> None:
-        """A step with only a percentage target renders the percentage."""
-        plan = _plan(steps=[{"label": "Endurance", "duration_minutes": 45, "target_power_pct": 70}])
-
-        markdown = build_plan_markdown(plan, "2026-09-21")
-
-        assert "| Endurance | 45m | 70% | — |" in markdown
-
-    def test_renders_placeholder_without_target(self) -> None:
-        """A step without any target renders an em dash placeholder."""
-        plan = _plan(steps=[{"label": "Free ride", "duration_minutes": 30}])
-
-        markdown = build_plan_markdown(plan, "2026-09-21")
-
-        assert "| Free ride | 30m | — | — |" in markdown
-
-
-# ---------------------------------------------------------------------------
 # Event arguments
 # ---------------------------------------------------------------------------
 
@@ -244,132 +196,147 @@ class TestBuildEventArguments:
 
 
 class TestApprovePlan:
-    """Two-step approval orchestration."""
+    """Single-step approval orchestration (MADR-0033)."""
 
-    async def test_successful_approval_calls_both_tools(self) -> None:
-        """A healthy approval schedules the event and commits the Markdown file."""
-        hub = FakeHub(
-            {
-                COACH_CREATE_EVENT_TOOL: json.dumps({"id": "e1", "status": "created"}),
-                GITHUB_COMMIT_FILE_TOOL: json.dumps({"commit": {"sha": "abc"}}),
-            }
-        )
+    async def test_successful_approval_schedules_the_event(self) -> None:
+        """A healthy approval executes exactly one Intervals.icu scheduling call."""
+        hub = FakeHub({COACH_CREATE_EVENT_TOOL: json.dumps({"id": "e1", "status": "created"})})
 
-        response = await approve_plan(hub, _plan(), repo="fpittelo/coach")
+        response = await approve_plan(hub, _plan())
 
         assert response.status == "approved"
         assert response.plan_title == "Threshold Builder"
         assert response.week_id == "2026-W38"
         assert response.date == "2026-09-21"
-        assert [step.step for step in response.steps] == ["intervals_event", "github_commit"]
-        assert all(step.success for step in response.steps)
+        assert [step.step for step in response.steps] == ["intervals_event"]
+        assert response.steps[0].success is True
+        assert response.steps[0].detail == {"id": "e1", "status": "created"}
 
+        assert len(hub.calls) == 1
         event_name, event_args = hub.calls[0]
         assert event_name == COACH_CREATE_EVENT_TOOL
         assert event_args is not None
         assert event_args["start_date_local"] == "2026-09-21T08:00:00"
 
-        commit_name, commit_args = hub.calls[1]
-        assert commit_name == GITHUB_COMMIT_FILE_TOOL
-        assert commit_args is not None
-        assert commit_args["owner"] == "fpittelo"
-        assert commit_args["repo"] == "coach"
-        assert commit_args["path"] == "plans/2026-W38.md"
-        assert commit_args["branch"] == "main"
-        assert "# Threshold Builder" in commit_args["content"]
+    async def test_failed_event_write_reports_failed_status(self) -> None:
+        """An upstream error degrades the single step and the overall status."""
+        hub = FakeHub({COACH_CREATE_EVENT_TOOL: json.dumps({"error": "intervals down"})})
 
-    async def test_partial_failure_reports_partial_status(self) -> None:
-        """A failing GitHub commit degrades the overall status to partial."""
-        hub = FakeHub(
-            {
-                COACH_CREATE_EVENT_TOOL: json.dumps({"id": "e1"}),
-                GITHUB_COMMIT_FILE_TOOL: json.dumps({"error": "branch protected"}),
-            }
-        )
-
-        response = await approve_plan(hub, _plan(), repo="fpittelo/coach")
-
-        assert response.status == "partial"
-        assert response.steps[0].success is True
-        assert response.steps[1].success is False
-        assert response.steps[1].error == "branch protected"
-
-    async def test_total_failure_reports_failed_status(self) -> None:
-        """When both side effects fail the status is failed."""
-        hub = FakeHub(
-            {
-                COACH_CREATE_EVENT_TOOL: json.dumps({"error": "intervals down"}),
-                GITHUB_COMMIT_FILE_TOOL: json.dumps({"error": "github down"}),
-            }
-        )
-
-        response = await approve_plan(hub, _plan(), repo="fpittelo/coach")
+        response = await approve_plan(hub, _plan())
 
         assert response.status == "failed"
-        assert all(not step.success for step in response.steps)
+        assert response.steps[0].success is False
+        assert response.steps[0].error == "intervals down"
 
     async def test_malformed_tool_response_is_a_failure(self) -> None:
         """A non-JSON tool response is reported as a failure, never a crash."""
-        hub = FakeHub(
-            {
-                COACH_CREATE_EVENT_TOOL: "not-json",
-                GITHUB_COMMIT_FILE_TOOL: json.dumps({"ok": True}),
-            }
-        )
+        hub = FakeHub({COACH_CREATE_EVENT_TOOL: "not-json"})
 
-        response = await approve_plan(hub, _plan(), repo="fpittelo/coach")
+        response = await approve_plan(hub, _plan())
 
-        assert response.status == "partial"
+        assert response.status == "failed"
         assert response.steps[0].success is False
         assert response.steps[0].error is not None
 
     async def test_non_object_tool_response_is_a_failure(self) -> None:
         """A JSON array tool response is reported as a failure, never a crash."""
-        hub = FakeHub(
-            {
-                COACH_CREATE_EVENT_TOOL: "[1, 2]",
-                GITHUB_COMMIT_FILE_TOOL: json.dumps({"ok": True}),
-            }
-        )
+        hub = FakeHub({COACH_CREATE_EVENT_TOOL: "[1, 2]"})
 
-        response = await approve_plan(hub, _plan(), repo="fpittelo/coach")
+        response = await approve_plan(hub, _plan())
 
-        assert response.status == "partial"
+        assert response.status == "failed"
         assert response.steps[0].success is False
         assert response.steps[0].error == "Malformed tool response"
 
-    async def test_invalid_repository_fails_commit_step(self) -> None:
-        """A malformed repository slug fails the commit step without calling GitHub."""
+
+# ---------------------------------------------------------------------------
+# C1 structured approval log line (MADR-0033 Appendix B)
+# ---------------------------------------------------------------------------
+
+
+class TestPlanApprovalLogLine:
+    """C1: metadata-only structured log on every approval attempt.
+
+    The line replaces the retired GitHub-commit attestation leg of B6: it
+    carries the plan correlation id, the sanitized Intervals.icu event id, the
+    outcome, a UTC ISO-8601 timestamp and a duration — and no plan prose
+    (MADR-0034 C6 metadata-only posture).
+    """
+
+    @staticmethod
+    def _messages(caplog: pytest.LogCaptureFixture) -> list[str]:
+        """Return the messages emitted by the approval logger."""
+        return [r.getMessage() for r in caplog.records if r.name == APPROVAL_LOGGER]
+
+    async def test_approved_attempt_emits_the_metadata_fields(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Every C1 field is present on a successful attempt."""
         hub = FakeHub({COACH_CREATE_EVENT_TOOL: json.dumps({"id": "e1"})})
 
-        response = await approve_plan(hub, _plan(), repo="not-a-slug")
+        with caplog.at_level(logging.INFO, logger=APPROVAL_LOGGER):
+            await approve_plan(hub, _plan())
 
-        assert response.status == "partial"
-        assert response.steps[1].success is False
-        assert "not-a-slug" in (response.steps[1].error or "")
-        assert all(name != GITHUB_COMMIT_FILE_TOOL for name, _ in hub.calls)
+        messages = self._messages(caplog)
+        assert len(messages) == 1
+        line = messages[0]
+        assert "event=plan_approval" in line
+        # The flow persists no draft id → ISO week + resolved target date.
+        assert "plan_draft_id=2026-W38:2026-09-21" in line
+        assert "intervals_event_id=e1" in line
+        assert "outcome=approved" in line
+        assert re.search(r"timestamp=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", line)
+        assert re.search(r"duration_ms=\d+\.\d+", line)
 
-    async def test_custom_branch_and_directory_are_forwarded(self) -> None:
-        """Branch and directory overrides reach the GitHub commit payload."""
-        hub = FakeHub(
-            {
-                COACH_CREATE_EVENT_TOOL: json.dumps({"id": "e1"}),
-                GITHUB_COMMIT_FILE_TOOL: json.dumps({"ok": True}),
-            }
-        )
+    async def test_failed_attempt_logs_without_an_event_id(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A failed attempt still emits the line, with a placeholder event id."""
+        hub = FakeHub({COACH_CREATE_EVENT_TOOL: json.dumps({"error": "intervals down"})})
 
-        await approve_plan(
-            hub,
-            _plan(),
-            repo="fpittelo/coach",
-            branch="dev",
-            directory="training-plans",
-        )
+        with caplog.at_level(logging.INFO, logger=APPROVAL_LOGGER):
+            await approve_plan(hub, _plan())
 
-        _, commit_args = hub.calls[1]
-        assert commit_args is not None
-        assert commit_args["branch"] == "dev"
-        assert commit_args["path"] == "training-plans/2026-W38.md"
+        messages = self._messages(caplog)
+        assert len(messages) == 1
+        assert "outcome=failed" in messages[0]
+        assert "intervals_event_id=-" in messages[0]
+
+    async def test_unsafe_event_id_is_never_logged(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """An event id outside the structural safe shape is never logged."""
+        hub = FakeHub({COACH_CREATE_EVENT_TOOL: json.dumps({"id": "e1 drop tables"})})
+
+        with caplog.at_level(logging.INFO, logger=APPROVAL_LOGGER):
+            await approve_plan(hub, _plan())
+
+        line = self._messages(caplog)[0]
+        assert "intervals_event_id=-" in line
+        assert "drop tables" not in line
+
+    async def test_log_line_carries_no_plan_prose(
+        self,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """Title, summary, rationale and step labels never reach the log."""
+        hub = FakeHub({COACH_CREATE_EVENT_TOOL: json.dumps({"id": "e1"})})
+
+        with caplog.at_level(logging.INFO, logger=APPROVAL_LOGGER):
+            await approve_plan(hub, _plan())
+
+        line = self._messages(caplog)[0]
+        for prose in (
+            "Threshold Builder",
+            "Three by twelve minutes at threshold.",
+            "Raise FTP ahead of the build block.",
+            "Warm-up",
+            "150w",
+        ):
+            assert prose not in line
 
 
 # ---------------------------------------------------------------------------
@@ -387,13 +354,8 @@ class TestPlanApproveEndpoint:
         return TestClient(app)
 
     def test_approve_returns_structured_response(self, settings: Settings) -> None:
-        """A valid approval returns the aggregated two-step outcome."""
-        hub = FakeHub(
-            {
-                COACH_CREATE_EVENT_TOOL: json.dumps({"id": "e1"}),
-                GITHUB_COMMIT_FILE_TOOL: json.dumps({"ok": True}),
-            }
-        )
+        """A valid approval returns the aggregated single-step outcome."""
+        hub = FakeHub({COACH_CREATE_EVENT_TOOL: json.dumps({"id": "e1"})})
         client = self._client_with(settings, hub)
 
         response = client.post(
@@ -405,9 +367,44 @@ class TestPlanApproveEndpoint:
         payload = response.json()
         assert payload["status"] == "approved"
         assert payload["week_id"] == "2026-W38"
-        assert len(payload["steps"]) == 2
+        assert len(payload["steps"]) == 1
+        assert payload["steps"][0]["step"] == "intervals_event"
         assert hub.entered is True
         assert hub.exited is True
+
+    def test_approve_executes_exactly_one_intervals_call(self, settings: Settings) -> None:
+        """#442 AC2: one execute_tool call, zero GitHub calls."""
+        hub = FakeHub({COACH_CREATE_EVENT_TOOL: json.dumps({"id": "e1"})})
+        client = self._client_with(settings, hub)
+
+        response = client.post(
+            "/api/plan/approve",
+            json={"plan": _plan().model_dump()},
+        )
+
+        assert response.status_code == 200
+        assert [name for name, _ in hub.calls] == [COACH_CREATE_EVENT_TOOL]
+
+    def test_refused_attempt_is_logged_as_refused(
+        self,
+        settings: Settings,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """A hub-unreachable attempt answers 503 AND emits the C1 refusal line."""
+        client = self._client_with(settings, FailingHub())
+
+        with caplog.at_level(logging.INFO, logger=APPROVAL_LOGGER):
+            response = client.post(
+                "/api/plan/approve",
+                json={"plan": _plan().model_dump()},
+            )
+
+        assert response.status_code == 503
+        messages = [r.getMessage() for r in caplog.records if r.name == APPROVAL_LOGGER]
+        assert len(messages) == 1
+        assert "event=plan_approval" in messages[0]
+        assert "outcome=refused" in messages[0]
+        assert "intervals_event_id=-" in messages[0]
 
     def test_missing_plan_is_rejected(self, settings: Settings) -> None:
         """A payload without a plan is rejected with 422."""
@@ -459,8 +456,22 @@ class TestPlanApproveEndpoint:
 
 
 # ---------------------------------------------------------------------------
-# Request model
+# Contract models
 # ---------------------------------------------------------------------------
+
+
+class TestPlanApprovalContract:
+    """#442 contract pins (MADR-0033 decisions 2-3)."""
+
+    def test_partial_stays_reserved_in_the_status_literal(self) -> None:
+        """``partial`` remains in the Literal but the flow only emits two values."""
+        statuses = set(get_args(PlanApprovalResponse.model_fields["status"].annotation))
+        assert statuses == {"approved", "partial", "failed"}
+
+    def test_approval_step_is_a_single_intervals_effect(self) -> None:
+        """The retired github_commit step is gone from the step literal."""
+        steps = set(get_args(ApprovalStepResult.model_fields["step"].annotation))
+        assert steps == {"intervals_event"}
 
 
 class TestPlanApprovalRequest:

@@ -2132,7 +2132,7 @@ function coachApp() {
       if (!this.plan || this.approval.state === "submitting") {
         return;
       }
-      this.approval = { state: "submitting", message: "Pushing plan…" };
+      this.approval = { state: "submitting", message: "Scheduling plan…" };
 
       fetch("/api/plan/approve", {
         method: "POST",
@@ -2147,12 +2147,12 @@ function coachApp() {
           if (body.status === "approved") {
             this.approval = {
               state: "approved",
-              message: "Plan approved and pushed.",
+              message: "Plan approved and scheduled.",
             };
           } else {
             this.approval = {
               state: "error",
-              message: "Plan partially pushed. Review the server logs.",
+              message: "Plan approval failed. Review the server logs.",
             };
           }
         })
@@ -2739,9 +2739,8 @@ function coachApp() {
     },
 
     stepTargetText(step) {
-      // Target label mirroring the server's plan_approval._format_target
-      // vocabulary (#235): watts preferred, with the % of FTP alongside
-      // when the step carries both.
+      // Target label vocabulary (#235): watts preferred, with the % of FTP
+      // alongside when the step carries both.
       if (step.target_power_watts != null) {
         return step.target_power_pct != null
           ? step.target_power_watts + " W (" + step.target_power_pct + "%)"

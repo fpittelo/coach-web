@@ -22,21 +22,6 @@ class Settings(BaseSettings):
     COACH_MCP_URL: str = "http://coach-mcp:8000/sse"
     """Coach MCP server endpoint (Docker service discovery on coach-net)."""
 
-    GITHUB_MCP_URL: str = "http://github-mcp:8001/"
-    """GitHub MCP server endpoint (streamable HTTP on coach-net)."""
-
-    GITHUB_TOKEN: str = ""
-    """GitHub PAT for training plan issues (empty default for local dev)."""
-
-    GITHUB_REPO: str = "fpittelo/coach"
-    """Repository containing training plan issues."""
-
-    GITHUB_PLAN_BRANCH: str = "main"
-    """Branch receiving approved Markdown training plans."""
-
-    GITHUB_PLAN_DIR: str = "plans"
-    """Directory inside the repository holding approved Markdown plans."""
-
     OPENROUTER_API_KEY: str = ""
     """OpenRouter API key (env var only; never logged or persisted)."""
 
