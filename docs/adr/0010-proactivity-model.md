@@ -76,6 +76,15 @@ pending → prompted → answered | dismissed → folded-into-weekly-review
 
 Dismissal flags persist per MADR-008 (`debrief_dismissal_flags`): once a session is dismissed or answered, the page-load check excludes it — **no re-greet for dismissed or answered sessions** on any subsequent page load or lane restart. The greeting check is a pure function of (ICU completed sessions, debrief entries, dismissal flags); re-running it is side-effect-free except for the idempotent `pending → prompted` transition.
 
+### Inline composer nudge policy (#474 S1 / #476)
+
+The pending-debrief surfacing above the composer is **bounded and low-noise** — the banner is a nudge, never a backlog dump:
+
+- **Budget (max 1):** the inline payload carries at most **one** nudge. `GET /api/debrief/pending` answers the bounded structure `{primary_nudge, remaining_count}` (the unbounded `pending` banner array is retired). The compact quick-rate bar (#478 S3) renders `primary_nudge`; `remaining_count` feeds its `+N older` overflow indicator.
+- **Freshness TTL (default 72h / 3 days):** an unrated session older than the window is **excluded** from inline nudges — subjective RPE recall has decayed, so the prompt would be noise. The window is configured by `DEBRIEF_NUDGE_FRESHNESS_HOURS` (default `72`); age is measured from the plan-session date (midnight-anchored, day granularity). The coach-prompt digest derivation keeps its own semantics: the TTL applies to the **inline nudge surface** only.
+- **Ordering rubric:** eligible sessions rank **newest-first** (the most recent memory is the most reliable); two slots on the **same day** rank by planned load (`planned_tss`) descending — a key/intense session outranks a routine endurance one, and a slot without a numeric load ranks last.
+- **No LLM in selection:** the policy is a pure function of (pending candidates, today, the freshness window) — no model call, no I/O. Dismissal persistence remains a separate concern (S2 #477, the sprint's single Alembic migration).
+
 ### Latency budget
 
 The page-load greeting check is **asynchronous and must not delay first paint**: the UI renders bootstrap immediately; the ICU query runs in the background; the greeting (coach's first message) and the banner **stream in after bootstrap** via the existing SSE/event path (ADR-006 streaming contract). A slow or failing ICU call degrades to "no greeting", never to a slow page.

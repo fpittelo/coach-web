@@ -108,6 +108,7 @@ from coach_web.debrief import (
     parse_plan_day_rows,
     pending_debrief_digest,
     save_debrief,
+    select_debrief_nudge_payload,
     upsert_week_adherence,
 )
 from coach_web.errors import (
@@ -1925,26 +1926,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         tags=["debrief"],
     )
     async def get_pending_debriefs_endpoint(request: Request) -> PendingDebriefResponse:
-        """List the athlete's completed plan sessions awaiting a debrief (#189 AC3).
+        """Return the athlete's single bounded inline debrief nudge (#189, #476).
 
         The derivation is per-athlete (AC4) and metadata-only (MADR-0010
-        privacy posture: date + title, never notes or RPE). A persistence
-        failure degrades to an empty list — the pending-debrief banner is a
+        privacy posture: date, title, planned load — never notes or RPE).
+        The selection policy (#476) is PURE — budget 1, freshness TTL from
+        ``DEBRIEF_NUDGE_FRESHNESS_HOURS``, newest-first ordering with a
+        planned-load tie-break — so this endpoint never invokes the LLM
+        (AC5) and never returns an unbounded banner array (AC4). A
+        persistence failure degrades to the empty payload — the nudge is a
         passive reminder and must never break the page (MADR-0010 latency
         contract: degrade to silence, never to a slow or failing page).
         """
         settings: Settings = request.app.state.settings
         athlete_id = _athlete_id_for_session(settings, request.cookies.get(SESSION_COOKIE))
         session_factory = request.app.state.db_session_factory
+        today = date.today()
         try:
             async with session_factory() as session:
-                pending = await list_pending_debriefs(
-                    session, athlete_id=athlete_id, today=date.today()
-                )
+                pending = await list_pending_debriefs(session, athlete_id=athlete_id, today=today)
         except (OSError, SQLAlchemyError) as exc:
             logger.warning("Pending debrief derivation failed (%s)", type(exc).__name__)
             pending = []
-        return PendingDebriefResponse(pending=pending)
+        return select_debrief_nudge_payload(
+            pending, today=today, freshness_hours=settings.DEBRIEF_NUDGE_FRESHNESS_HOURS
+        )
 
     @application.get(
         "/api/admin/agent-settings",

@@ -61,6 +61,16 @@ class Settings(BaseSettings):
     CACHE_TTL_SECONDS: int = 60
     """Default cache TTL for fetched data."""
 
+    DEBRIEF_NUDGE_FRESHNESS_HOURS: int = 72
+    """Freshness window for inline composer debrief nudges (#476 AC2).
+
+    Unrated sessions older than this are never nudged inline: subjective RPE
+    recall decays, so the composer only prompts while memory is reliable.
+    Default 72h (3 days); configurable per lane. Consumed by
+    ``debrief.select_debrief_nudge_payload`` — the coach-prompt digest
+    derivation is unaffected (it is not an inline nudge surface).
+    """
+
     LOG_LEVEL: str = "INFO"
     """Logging level."""
 
