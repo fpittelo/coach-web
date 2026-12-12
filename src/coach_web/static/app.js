@@ -2511,12 +2511,22 @@ function coachApp() {
     },
 
     dismissPendingDebrief(key) {
-      // Client-only dismissal (#165 component 4): the reminder reappears
-      // on the next page load — acceptable for a passive reminder (KIS;
-      // no dismissal persistence in 3.1).
+      // Persisted dismissal (#477 AC1/AC2): the × hides the banner
+      // optimistically and posts the key to the lightweight, non-LLM
+      // dismissal endpoint — the dismissal then survives reloads and later
+      // logins. A failed write keeps the passive posture (MADR-0010:
+      // degrade to silence, never an error banner); the reminder may
+      // reappear on the next page load.
       this.pendingDebriefs = this.pendingDebriefs.filter(
         (item) => item.plan_session_key !== key
       );
+      fetch("/api/debrief/nudge/dismiss", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan_session_key: key }),
+      }).catch(() => {
+        // Passive reminder: silence is the failure mode.
+      });
     },
 
     stepProfileRows(plan) {

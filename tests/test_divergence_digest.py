@@ -889,6 +889,10 @@ class TestDivergenceDigestScope:
         Superseded for #349 (MADR-0025): the server-owned conversation
         surface (``/api/conversation`` GET/reset/purge) is sanctioned
         surface; its contract is pinned by :mod:`tests.test_conversation_api`.
+        Superseded for #477 (MADR-0010 S2): the persisted nudge dismissal
+        endpoints (``/api/debrief/nudge/dismiss`` and ``.../dismiss-all``)
+        are sanctioned surface; their contract is pinned by
+        :mod:`tests.test_debrief_api`.
         """
         app = create_app(settings)
         api_paths = {
@@ -905,6 +909,8 @@ class TestDivergenceDigestScope:
             "/api/periodization/approve",
             "/api/debrief",
             "/api/debrief/pending",
+            "/api/debrief/nudge/dismiss",
+            "/api/debrief/nudge/dismiss-all",
             "/api/admin/agent-settings",
             "/api/conversation",
             "/api/conversation/reset",
@@ -921,6 +927,9 @@ class TestDivergenceDigestScope:
         Superseded for #348: migration 0008 (conversation memory,
         MADR-0025) extends the chain — the digest still persists nothing
         of its own.
+        Superseded for #477: migration 0010 (debrief nudge dismissal flags,
+        MADR-0010 S2) extends the chain — the divergence digest still
+        persists nothing of its own.
         """
         import coach_web.app  # noqa: F401 - pulls every model module into Base
         import coach_web.conversation  # noqa: F401 - #348's app-independent store
@@ -930,6 +939,7 @@ class TestDivergenceDigestScope:
             "athlete_objectives",
             "conversation_messages",
             "conversation_threads",
+            "debrief_dismissal_flags",
             "debriefs",
             "periodization_phases",
             "plan_drafts",
@@ -951,6 +961,7 @@ class TestDivergenceDigestScope:
             "0007_agent_settings.py",
             "0008_conversation_memory.py",
             "0009_standing_athlete_preferences.py",
+            "0010_debrief_dismissal_flags.py",
         ]
 
     def test_the_digest_module_imports_no_mcp_or_icu_client(self) -> None:

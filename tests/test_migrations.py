@@ -272,7 +272,8 @@ class TestPeriodizationMigration:
         table. Superseded for #189: migration 0004 adds the C2 ``debriefs``
         table. Superseded for #234: migration 0005 adds the C3
         ``week_adherence`` metric table, so head now carries five domain
-        tables.
+        tables. Superseded for #477: migration 0010 adds the C3
+        ``debrief_dismissal_flags`` table.
         """
         command.upgrade(alembic_config(), "head")
 
@@ -286,6 +287,7 @@ class TestPeriodizationMigration:
             "agent_settings",
             "conversation_threads",
             "conversation_messages",
+            "debrief_dismissal_flags",
         }
 
     def test_phase_table_columns_match_the_madr008_schema(self, db_path: Path) -> None:
@@ -432,7 +434,7 @@ class TestPeriodizationMigration:
         assert "objective_id" in _phase_indexed_columns(db_path)
 
     def test_upgrade_head_is_idempotent(self, db_path: Path) -> None:
-        """Re-running upgrade head is a no-op and the version stays at 0009.
+        """Re-running upgrade head is a no-op and the version stays at 0010.
 
         Superseded for #168: migration 0003 (plan_drafts) extends the chain.
         Superseded for #189: migration 0004 (debriefs) extends the chain.
@@ -441,14 +443,15 @@ class TestPeriodizationMigration:
         the chain. Superseded for #361: migration 0007 (agent_settings)
         extends the chain. Superseded for #348: migration 0008 (conversation
         memory) extends the chain. Superseded for #419: migration 0009
-        (standing preferences) extends the chain.
+        (standing preferences) extends the chain. Superseded for #477:
+        migration 0010 (debrief nudge dismissal flags) extends the chain.
         """
         command.upgrade(alembic_config(), "head")
         command.upgrade(alembic_config(), "head")
 
         with _connect(db_path) as conn:
             version = conn.execute("SELECT version_num FROM alembic_version").fetchone()[0]
-        assert version == "0009"
+        assert version == "0010"
 
     def test_downgrade_to_0001_drops_the_phase_table(self, db_path: Path) -> None:
         """Downgrade to 0001 removes periodization_phases (authored, per ADR)."""
@@ -1061,7 +1064,8 @@ class TestAgentSettingsMigration:
         """After upgrade head, agent_settings joins the domain tables (#361).
 
         Superseded for #348: migration 0008 (conversation memory) extends
-        the domain table set.
+        the domain table set. Superseded for #477: migration 0010 (nudge
+        dismissal flags) extends the domain table set.
         """
         command.upgrade(alembic_config(), "head")
 
@@ -1075,6 +1079,7 @@ class TestAgentSettingsMigration:
             "agent_settings",
             "conversation_threads",
             "conversation_messages",
+            "debrief_dismissal_flags",
         }
 
     def test_columns_match_the_madr0026_schema(self, db_path: Path) -> None:
@@ -1718,3 +1723,125 @@ class TestConversationMemoryMigration:
         tables = _table_names(db_path)
         assert "conversation_threads" not in tables
         assert "conversation_messages" not in tables
+
+
+# ---------------------------------------------------------------------------
+# Migration 0010 — debrief nudge dismissal flags (MADR-0010, #477)
+# ---------------------------------------------------------------------------
+
+EXPECTED_DEBRIEF_DISMISSAL_COLUMNS = (
+    "id",
+    "athlete_id",
+    "plan_session_key",
+    "dismissed_at",
+)
+
+DEBRIEF_DISMISSAL_UNIQUE = "uq_debrief_dismissal_athlete_session"
+
+
+def _dismissal_table_sql(db_path: Path) -> str:
+    """Return the CREATE TABLE statement text of debrief_dismissal_flags."""
+    with _connect(db_path) as conn:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master " "WHERE type='table' AND name='debrief_dismissal_flags'"
+        ).fetchone()
+    assert row is not None, "debrief_dismissal_flags table is missing"
+    return str(row[0])
+
+
+def _dismissal_column_flags(db_path: Path) -> dict[str, tuple[bool, bool]]:
+    """Return ``(notnull, is_pk)`` flags per column of the dismissal table."""
+    with _connect(db_path) as conn:
+        rows = conn.execute("PRAGMA table_info(debrief_dismissal_flags)").fetchall()
+    return {row[1]: (bool(row[3]), bool(row[5])) for row in rows}
+
+
+class TestDebriefDismissalMigration:
+    """Migration 0010 creates the metadata-only dismissal flag store (#477).
+
+    The table is the MADR-0010 dismissal sink referenced by the proactivity
+    record: one row per (athlete, dismissed planned session) with the
+    dismissal timestamp. It is C3 metadata ONLY — the C2 health content
+    (RPE, notes) has no column here, and the migration never touches the
+    encrypted ``debriefs`` table. The downgrade drops the table cleanly.
+    """
+
+    def test_upgrade_head_creates_the_dismissal_table(self, db_path: Path) -> None:
+        """Upgrade to head adds debrief_dismissal_flags next to the 0004 tables."""
+        command.upgrade(alembic_config(), "head")
+
+        tables = _table_names(db_path)
+        assert "debrief_dismissal_flags" in tables
+        assert "debriefs" in tables
+        assert "week_adherence" in tables
+
+    def test_columns_match_the_metadata_only_schema(self, db_path: Path) -> None:
+        """The exact column set: athlete, session key and dismissal timestamp."""
+        command.upgrade(alembic_config(), "head")
+
+        assert tuple(_dismissal_column_flags(db_path)) == EXPECTED_DEBRIEF_DISMISSAL_COLUMNS
+
+    def test_required_columns_are_not_null(self, db_path: Path) -> None:
+        """athlete_id, plan_session_key and dismissed_at are required."""
+        command.upgrade(alembic_config(), "head")
+
+        flags = _dismissal_column_flags(db_path)
+        for column in ("athlete_id", "plan_session_key", "dismissed_at"):
+            assert flags[column][0] is True, column
+        assert flags["id"][1] is True
+        assert [name for name, (_, pk) in flags.items() if pk] == ["id"]
+
+    def test_no_health_data_columns_exist(self, db_path: Path) -> None:
+        """The C3 pin: no RPE, notes or wellness column on the dismissal table."""
+        command.upgrade(alembic_config(), "head")
+
+        columns = set(_dismissal_column_flags(db_path))
+        assert columns == set(EXPECTED_DEBRIEF_DISMISSAL_COLUMNS)
+        assert not columns & {"rpe", "notes_encrypted", "wellness"}
+
+    def test_athlete_session_pair_is_unique(self, db_path: Path) -> None:
+        """A duplicate dismissal for the same athlete + session fails the UNIQUE."""
+        command.upgrade(alembic_config(), "head")
+
+        with _connect(db_path) as conn:
+            conn.execute(
+                "INSERT INTO debrief_dismissal_flags "
+                "(athlete_id, plan_session_key, dismissed_at) VALUES (1, '2026-12-10', 't')"
+            )
+            with pytest.raises(sqlite3.IntegrityError, match="UNIQUE constraint failed"):
+                conn.execute(
+                    "INSERT INTO debrief_dismissal_flags "
+                    "(athlete_id, plan_session_key, dismissed_at) VALUES (1, '2026-12-10', 't2')"
+                )
+
+    def test_unique_constraint_is_declared(self, db_path: Path) -> None:
+        """The UNIQUE (athlete_id, plan_session_key) constraint is in the DDL."""
+        command.upgrade(alembic_config(), "head")
+
+        assert DEBRIEF_DISMISSAL_UNIQUE in _dismissal_table_sql(db_path)
+
+    def test_downgrade_to_0009_drops_the_table(self, db_path: Path) -> None:
+        """Downgrade 0010 → 0009 is clean: the table goes, the rest stays."""
+        command.upgrade(alembic_config(), "head")
+        command.downgrade(alembic_config(), "0009")
+
+        tables = _table_names(db_path)
+        assert "debrief_dismissal_flags" not in tables
+        assert "debriefs" in tables
+        assert "agent_settings" in tables
+
+    def test_round_trip_0009_0010_0009_head(self, db_path: Path) -> None:
+        """0009 → 0010 → 0009 → head replays cleanly (AC4 round trip)."""
+        command.upgrade(alembic_config(), "0009")
+        assert "debrief_dismissal_flags" not in _table_names(db_path)
+
+        command.upgrade(alembic_config(), "head")
+        assert tuple(_dismissal_column_flags(db_path)) == EXPECTED_DEBRIEF_DISMISSAL_COLUMNS
+
+        command.downgrade(alembic_config(), "0009")
+        assert "debrief_dismissal_flags" not in _table_names(db_path)
+
+        command.upgrade(alembic_config(), "head")
+        with _connect(db_path) as conn:
+            count = conn.execute("SELECT COUNT(*) FROM debrief_dismissal_flags").fetchone()[0]
+        assert count == 0

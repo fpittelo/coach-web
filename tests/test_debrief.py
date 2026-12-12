@@ -46,6 +46,7 @@ from coach_web.debrief import (
     athlete_id_from_email,
     build_debrief_cipher,
     decrypt_rpe,
+    dismiss_debrief_nudges,
     list_debrief_rpes,
     list_pending_debriefs,
     parse_plan_day_rows,
@@ -585,6 +586,99 @@ class TestListPendingDebriefs:
         )
 
         assert pending == []
+
+
+class TestDismissDebriefNudges:
+    """Persisted nudge dismissal — metadata rows & pending filtering (#477).
+
+    A dismissal is the athlete's explicit "do not nudge this session again"
+    decision. It persists as metadata only (athlete + session key +
+    timestamp — MADR-008 C3: no RPE, no notes, no wellness value), is
+    idempotent per (athlete, session) and is NOT a debrief: adherence and
+    the divergence digest keep counting only real ``debriefs`` rows.
+    """
+
+    async def test_dismissal_persists_metadata_only_rows(
+        self, db_session_factory, db_path: Path
+    ) -> None:
+        """One row per dismissed session key; no health content columns."""
+        async with db_session_factory() as session:
+            written = await dismiss_debrief_nudges(
+                session,
+                athlete_id=DEFAULT_ATHLETE_ID,
+                plan_session_keys=["2026-10-05", "2026-10-06"],
+            )
+
+        assert written == 2
+        with sqlite3.connect(db_path) as conn:
+            rows = conn.execute(
+                "SELECT athlete_id, plan_session_key FROM debrief_dismissal_flags "
+                "ORDER BY plan_session_key"
+            ).fetchall()
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(debrief_dismissal_flags)")]
+        assert [tuple(row) for row in rows] == [
+            (DEFAULT_ATHLETE_ID, "2026-10-05"),
+            (DEFAULT_ATHLETE_ID, "2026-10-06"),
+        ]
+        assert "rpe" not in columns
+        assert "notes_encrypted" not in columns
+
+    async def test_dismissal_is_idempotent(self, db_session_factory) -> None:
+        """Re-dismissing an already dismissed session writes no second row."""
+        async with db_session_factory() as session:
+            first = await dismiss_debrief_nudges(
+                session,
+                athlete_id=DEFAULT_ATHLETE_ID,
+                plan_session_keys=["2026-10-05", "2026-10-05"],
+            )
+            second = await dismiss_debrief_nudges(
+                session, athlete_id=DEFAULT_ATHLETE_ID, plan_session_keys=["2026-10-05"]
+            )
+
+        assert (first, second) == (1, 0)
+
+    async def test_empty_keys_write_nothing(self, db_session_factory, db_path: Path) -> None:
+        """An empty write set commits nothing (the Skip-all empty state)."""
+        async with db_session_factory() as session:
+            written = await dismiss_debrief_nudges(
+                session, athlete_id=DEFAULT_ATHLETE_ID, plan_session_keys=[]
+            )
+
+        assert written == 0
+        with sqlite3.connect(db_path) as conn:
+            count = conn.execute("SELECT COUNT(*) FROM debrief_dismissal_flags").fetchone()[0]
+        assert count == 0
+
+    async def test_dismissed_sessions_are_excluded_from_pending(self, db_session_factory) -> None:
+        """A dismissed session never resurfaces in the pending derivation (AC2)."""
+        async with db_session_factory() as session:
+            await _seed_approved_draft(session, _week_draft())
+            await dismiss_debrief_nudges(
+                session, athlete_id=DEFAULT_ATHLETE_ID, plan_session_keys=["2026-10-05"]
+            )
+
+        async with db_session_factory() as session:
+            pending = await list_pending_debriefs(
+                session, athlete_id=DEFAULT_ATHLETE_ID, today=date(2026, 10, 8)
+            )
+
+        assert [item.plan_session_key for item in pending] == ["2026-10-06"]
+
+    async def test_dismissal_is_per_athlete(self, db_session_factory) -> None:
+        """Athlete B's dismissal never hides athlete A's pending sessions (AC4)."""
+        other_athlete = athlete_id_from_email("other@example.com")
+        async with db_session_factory() as session:
+            await _seed_approved_draft(session, _week_draft())
+            await dismiss_debrief_nudges(
+                session, athlete_id=other_athlete, plan_session_keys=["2026-10-05"]
+            )
+
+        async with db_session_factory() as session:
+            pending = await list_pending_debriefs(
+                session, athlete_id=DEFAULT_ATHLETE_ID, today=date(2026, 10, 8)
+            )
+
+        assert [item.plan_session_key for item in pending] == ["2026-10-05", "2026-10-06"]
 
 
 class TestPendingDebriefDigest:
