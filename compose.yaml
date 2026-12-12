@@ -13,7 +13,7 @@
 #
 # Deliberately NOT in the base file (ADR-007, issue #109):
 #   - container_name / hostname → lanes are disambiguated by compose project
-#     name; service DNS names (coach-mcp, github-mcp) stay stable per network
+#     name; service DNS names (coach-web, coach-mcp) stay stable per network
 #   - host ports                → loopback ports are lane-specific (8100/8200/8000)
 #   - network name:             → the network derives from the project name
 #     (<project>_coach-net), so concurrent lanes never share a network
@@ -23,9 +23,10 @@
 # any container. Each service's environment mapping below names exactly the
 # variables that service needs:
 #   coach-web  → app config + OPENROUTER_API_KEY, GOOGLE_OIDC_CLIENT_SECRET,
-#                AUTH_SESSION_SECRET, GITHUB_TOKEN
+#                AUTH_SESSION_SECRET, DATA_ENCRYPTION_KEY
 #   coach-mcp  → MCP config + INTERVALS_API_KEY
-#   github-mcp → GITHUB_TOKEN (as GITHUB_PERSONAL_ACCESS_TOKEN) + toolsets
+# (2-container pod, MADR-0033/#443: the retired third sidecar and its runtime
+# PAT are gone — the exact service set is {coach-web, coach-mcp}.)
 
 services:
   coach-web:
@@ -33,7 +34,6 @@ services:
       APP_HOST: 0.0.0.0
       APP_PORT: "8000"
       COACH_MCP_URL: http://coach-mcp:8000/sse
-      GITHUB_MCP_URL: http://github-mcp:8001/
       CORS_ORIGINS: '${CORS_ORIGINS:-["http://localhost:8000"]}'
       LOG_LEVEL: '${LOG_LEVEL:-INFO}'
       CACHE_TTL_SECONDS: '${CACHE_TTL_SECONDS:-60}'
@@ -49,10 +49,6 @@ services:
       AUTH_REDIRECT_URI: '${AUTH_REDIRECT_URI:-}'
       AUTH_COOKIE_SECURE: '${AUTH_COOKIE_SECURE:-true}'
       TRUSTED_HOSTS: '${TRUSTED_HOSTS:-["localhost", "127.0.0.1"]}'
-      GITHUB_TOKEN: '${GITHUB_TOKEN:-}'
-      GITHUB_REPO: '${GITHUB_REPO:-fpittelo/coach}'
-      GITHUB_PLAN_BRANCH: '${GITHUB_PLAN_BRANCH:-main}'
-      GITHUB_PLAN_DIR: '${GITHUB_PLAN_DIR:-plans}'
       OPENROUTER_API_KEY: '${OPENROUTER_API_KEY:-}'
       OPENROUTER_BASE_URL: '${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}'
       OPENROUTER_MODEL: '${OPENROUTER_MODEL:-anthropic/claude-sonnet-4.5}'
@@ -72,8 +68,6 @@ services:
       - coach-data:/data
     depends_on:
       coach-mcp:
-        condition: service_healthy
-      github-mcp:
         condition: service_healthy
     networks:
       - coach-net
@@ -125,35 +119,6 @@ services:
       - /tmp:noexec,nosuid,size=64m
     healthcheck:
       test: ["CMD", "python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/sse', timeout=5).status == 200 else 1)"]
-      interval: 15s
-      timeout: 10s
-      retries: 5
-      start_period: 30s
-    deploy:
-      resources:
-        limits:
-          cpus: "1.0"
-          memory: 512M
-        reservations:
-          cpus: "0.25"
-          memory: 128M
-
-  github-mcp:
-    command: ["http", "--port", "8001", "--listen-host", "0.0.0.0"]
-    environment:
-      GITHUB_PERSONAL_ACCESS_TOKEN: '${GITHUB_TOKEN:-}'
-      GITHUB_TOOLSETS: '${GITHUB_TOOLSETS:-default}'
-    networks:
-      - coach-net
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    tmpfs:
-      - /tmp:noexec,nosuid,size=64m
-    healthcheck:
-      test: ["CMD", "/server/github-mcp-server", "--version"]
       interval: 15s
       timeout: 10s
       retries: 5

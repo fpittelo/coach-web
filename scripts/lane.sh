@@ -10,7 +10,7 @@
 #
 # Actions:
 #   up      build/start the lane, wait until the expected service set
-#           (coach-web, coach-mcp, github-mcp) is healthy — same wait-loop
+#           (coach-web, coach-mcp) is healthy — same wait-loop
 #           pattern as scripts/e2e-preflight.sh — then print the lane URL
 #           and the per-service states
 #   status  docker compose ps -a for the lane project only
@@ -175,7 +175,7 @@ case "${ACTION}" in
 import json
 import sys
 
-EXPECTED_SERVICES = {"coach-web", "coach-mcp", "github-mcp"}
+EXPECTED_SERVICES = {"coach-web", "coach-mcp"}
 
 raw = sys.stdin.read().strip()
 entries = []
@@ -217,7 +217,7 @@ sys.exit(0)
         done
 
         if [[ "${all_healthy}" != "true" ]]; then
-            error "The expected service set (coach-web, coach-mcp, github-mcp) did not become healthy within ${MAX_WAIT_SECONDS}s"
+            error "The expected service set (coach-web, coach-mcp) did not become healthy within ${MAX_WAIT_SECONDS}s"
             error "A crashed or absent sidecar fails this gate: 'docker compose ps -a' below lists every container, including exited ones."
             dc ps -a || true
             dc logs --tail 50 || true

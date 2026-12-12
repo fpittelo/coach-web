@@ -56,9 +56,9 @@ Execute with `BROWSER_*` tools: `browser_navigate` → `browser_snapshot` (acces
 
 | ID | Check | How | Expected |
 |---|---|---|---|
-| U1 | Zero-touch release convergence | Tag + publish the release; poll `/healthz` and `journalctl --user -u coach-web-update` | `/healthz` reports the release version ≤10 min after publishing, 3/3 services healthy, `outcome=success lane=healthy` in the state file |
+| U1 | Zero-touch release convergence | Tag + publish the release; poll `/healthz` and `journalctl --user -u coach-web-update` | `/healthz` reports the release version ≤10 min after publishing, 2/2 services healthy, `outcome=success lane=healthy` in the state file |
 | U2 | Reboot recovery | Reboot the host; observe the lane without login | Boot unit starts the lane (checkout guard passes), `/healthz` 200 on the pinned version, no manual step |
-| U3 | Rollback drill | `scripts/prod-update.sh --rollback`, then `--force` (timer stopped during the drill) | `/healthz` shows the previous version, then the pinned version again; 3/3 healthy after each swap; streak reset |
+| U3 | Rollback drill | `scripts/prod-update.sh --rollback`, then `--force` (timer stopped during the drill) | `/healthz` shows the previous version, then the pinned version again; 2/2 healthy after each swap; streak reset |
 | U4 | Restore rehearsal | `python -m coach_web.maintenance restore <snapshot> --output <scratch>` inside the container | Command prints `Database restored to <scratch path>`; follow with an operator row-count check on the scratch DB to confirm data (admin_guide restore runbook); live DB untouched |
 
 ## PR-comment report template (post in the validating agent's PR thread)
@@ -100,7 +100,7 @@ The closing DoD verification for any story validated this way gains the item:
 
 ## Prerequisites
 
-- [ ] `.env.prod` exists, is `chmod 600`, and carries: `COACH_WEB_IMAGE` (digest-pinned), `OPENROUTER_API_KEY`, `GITHUB_TOKEN` (read+write to the plan branch), `INTERVALS_API_KEY`, `GOOGLE_OIDC_CLIENT_ID`, `GOOGLE_OIDC_CLIENT_SECRET`, a lane-distinct `AUTH_SESSION_SECRET` (≥32 bytes), `AUTH_WHITELIST_EMAILS`.
+- [ ] `.env.prod` exists, is `chmod 600`, and carries: `COACH_WEB_IMAGE` (digest-pinned), `OPENROUTER_API_KEY`, `INTERVALS_API_KEY`, `GOOGLE_OIDC_CLIENT_ID`, `GOOGLE_OIDC_CLIENT_SECRET`, a lane-distinct `AUTH_SESSION_SECRET` (≥32 bytes), `AUTH_WHITELIST_EMAILS` (2-container pod, MADR-0033/#443 — no GitHub entries).
 - [ ] Google OAuth client registers redirect URI `http://localhost:8000/auth/callback` **and** `http://127.0.0.1:8000/auth/callback`.
 - [ ] `docker login ghcr.io` with a `read:packages` PAT.
 - [ ] Use a browser with the loopback `Secure`-cookie exception (Chromium/Firefox). **Safari will not store the session cookie over plain HTTP.**
@@ -113,8 +113,8 @@ docker compose -p coach-web-prod -f compose.yaml -f compose.prod.yml --env-file 
 ./scripts/e2e-preflight.sh prod
 ```
 
-- [ ] Pre-flight exits `0` and reports all three services present and healthy.
-- [ ] `docker compose -p coach-web-prod ps -a` shows `coach-web`, `coach-mcp`, `github-mcp` all `healthy`.
+- [ ] Pre-flight exits `0` and reports both services present and healthy.
+- [ ] `docker compose -p coach-web-prod ps -a` shows `coach-web`, `coach-mcp` both `healthy`.
 
 ## Step 1 — Anonymous access is denied (auth boundary)
 
@@ -146,7 +146,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: application/
 
 ## Step 4 — Tool calls
 
-- [ ] The agent invokes `coach-mcp` (Intervals.icu metrics) and/or `github-mcp` (plan issues) — visible in the streamed tool activity.
+- [ ] The agent invokes `coach-mcp` (Intervals.icu metrics) — visible in the streamed tool activity. (The former `github-mcp` plan-issue calls are retired, MADR-0033/#443.)
 - [ ] No secret material (API keys, tokens) appears in the UI, network responses, or container logs:
   ```bash
   docker compose -p coach-web-prod logs --tail 200 | grep -iE 'sk-or-|ghp_|api[_-]?key' || echo 'no secrets in logs'
@@ -158,8 +158,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: application/
 2. Review the plan approval card and click **Approve**.
 
 - [ ] `POST /api/plan/approve` returns success.
-- [ ] The plan Markdown is committed to `fpittelo/coach` (verify the commit in GitHub).
-- [ ] The workouts appear on the Intervals.icu calendar.
+- [ ] The workouts appear on the Intervals.icu calendar (the durable plan record lives in the encrypted store — the GitHub commit leg is retired, MADR-0033/#443).
 - [ ] The approval is attributable to the owner (single whitelisted identity).
 
 ## Step 5b — Direct calendar write (ERG `workout_doc.steps`)

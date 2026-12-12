@@ -36,6 +36,3 @@ services:
     # drift check (scripts/check_sidecar_drift.sh) fails when :dev moves; update
     # the pin deliberately (docs/admin_guide.md, "Sidecar Image Pinning").
     image: ${COACH_MCP_IMAGE:-ghcr.io/fpittelo/coach@sha256:1fab8ffb750a7226e2bacc79339bf83a4126414ea66e968f567de3119d059b82}
-
-  github-mcp:
-    image: ${GITHUB_MCP_IMAGE:-ghcr.io/github/github-mcp-server:v1.12.2}

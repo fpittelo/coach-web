@@ -31,10 +31,13 @@ name: Cloud Run Production Deploy
 #
 # One-time prerequisites (docs/admin_guide.md → Amendment 0001 deltas +
 # deploy lane + MADR-0031 bootstrap):
-#   - 6 Secret Manager secrets filled (#315 PO secret fill)
-#   - runtime SA coach-web-runtime: ONLY the 6 per-secret
+#   - 5 Secret Manager secrets filled (#315 PO secret fill; the 6th bootstrap
+#     shell, GITHUB_TOKEN, is retired per MADR-0033 C3 — #443 + admin-guide
+#     runbook)
+#   - runtime SA coach-web-runtime: ONLY the 5 per-secret
 #     roles/secretmanager.secretAccessor bindings (service identity — no
-#     invoker, no IAP, no IAM-mutation roles; MADR-0027 Amendment 0001)
+#     invoker, no IAP, no IAM-mutation roles; MADR-0027 Amendment 0001,
+#     count amended by Amendment 0006 / MADR-0033 C5)
 #   - deploy SA: roles/iap.admin RESOURCE-SCOPED on the coach-web IAP
 #     webServices resource (the former project-level binding was removed
 #     2026-11-22 per MADR-0027 Amendment 0005 / MADR-0031 C4; evidence on #427)
@@ -46,8 +49,9 @@ name: Cloud Run Production Deploy
 #     project-level run.admin) + resource-scoped roles/run.admin for the
 #     deployer ON the landing service (docs/admin_guide.md → MADR-0031
 #     bootstrap)
-#   - deploy SA: roles/secretmanager.viewer on EACH of the 6 secrets
-#     (per-secret metadata viewer — payload values are never accessed)
+#   - deploy SA: roles/secretmanager.viewer on EACH of the 5 secrets
+#     (per-secret metadata viewer — payload values are never accessed;
+#     count amended 6 → 5 by Amendment 0006 / MADR-0033 C5)
 #   - deploy SA: roles/iam.serviceAccountUser on the runtime SA (actAs
 #     bridge — the deploy sets the service's runtime identity; KEEP per
 #     MADR-0027 Amendment 0002 D1 — structurally required for
@@ -109,8 +113,9 @@ env:
   GCP_PROJECT_NUMBER: 853194930683
   DEPLOY_SA: coach-web-deployer@coach-web-509209.iam.gserviceaccount.com
   # Runtime identity of the service (MADR-0027 Amendment 0001): holds ONLY
-  # the six per-secret secretAccessor bindings — no invoker, no IAP, no
-  # IAM-mutation roles (service identity, not an invoker).
+  # the five per-secret secretAccessor bindings — no invoker, no IAP, no
+  # IAM-mutation roles (service identity, not an invoker; the count is
+  # amended 6 → 5 by Amendment 0006 / MADR-0033 C5).
   RUNTIME_SA: coach-web-runtime@coach-web-509209.iam.gserviceaccount.com
   # Public static landing surface (MADR-0031, #427): separate service with a
   # dedicated ZERO-ROLE service account (C1/C2), invoker exactly allUsers (C3),
@@ -134,7 +139,7 @@ jobs:
   # whole GCP pipeline in this one job is also what preserves the
   # one-approval-per-deploy-run contract (two gated jobs would prompt twice).
   deploy:
-    name: Pre-flight + deploy 3-container pod to Cloud Run
+    name: Pre-flight + deploy 2-container pod to Cloud Run
     runs-on: ubuntu-latest
     timeout-minutes: 30
     # Trigger filter (MADR-0035, #488): `workflow_run` fires for EVERY
@@ -282,13 +287,11 @@ jobs:
           echo "Resolved ${ref} -> ${repo}@${digest}"
           echo "ref=${repo}@${digest}" >> "$GITHUB_OUTPUT"
 
-      # Sidecar pins (#316): coach-mcp is the separate pipeline's prod lane
-      # tag resolved to its current digest; github-mcp is the pinned upstream
-      # release — the same constants deploy.yaml verifies (do not re-derive).
+      # Sidecar pin (#316): coach-mcp is the separate pipeline's prod lane
+      # tag resolved to its current digest (the github-mcp sidecar and its
+      # pinned upstream ref were retired — MADR-0033 / #443).
       - name: Resolve sidecar image refs
         id: sidecars
-        env:
-          GITHUB_MCP_REF: ghcr.io/github/github-mcp-server:v1.12.2@sha256:508a0857ec762b1ab1cece29193345b501fab1dd9d1228a7b617062954cecac6
         run: |
           set -euo pipefail
           resolve_digest() {
@@ -302,9 +305,7 @@ jobs:
           }
           coach_mcp_digest="$(resolve_digest "ghcr.io/fpittelo/coach:prod")"
           echo "coach-mcp resolves: ghcr.io/fpittelo/coach@${coach_mcp_digest}"
-          echo "github-mcp pinned:  ${GITHUB_MCP_REF}"
           echo "coach_mcp_ref=ghcr.io/fpittelo/coach@${coach_mcp_digest}" >> "$GITHUB_OUTPUT"
-          echo "github_mcp_ref=${GITHUB_MCP_REF}" >> "$GITHUB_OUTPUT"
 
       - name: Authenticate to GCP (WIF, keyless)
         uses: google-github-actions/auth@v2
@@ -321,13 +322,16 @@ jobs:
       # Grooming amendment #3: fail fast (5-second error, not a crash loop)
       # when a secret shell is still empty. Requires per-secret
       # roles/secretmanager.viewer bindings for the deploy SA on each of the
-      # six secrets (MADR-0027 Amendment 0001 — metadata only, payload values
-      # are never accessed; docs/admin_guide.md → Amendment 0001 deltas).
+      # five secrets (MADR-0027 Amendment 0001 — metadata only, payload values
+      # are never accessed; docs/admin_guide.md → Amendment 0001 deltas;
+      # the count is amended 6 → 5 by Amendment 0006 / MADR-0033 C5 — the
+      # GITHUB_TOKEN shell itself is retired per the MADR-0033 C3 runbook,
+      # docs/admin_guide.md → GITHUB_TOKEN retirement).
       - name: Fail fast when a Secret Manager shell has no enabled version
         run: |
           set -euo pipefail
           failed=0
-          for secret in OPENROUTER_API_KEY GOOGLE_OIDC_CLIENT_SECRET AUTH_SESSION_SECRET GITHUB_TOKEN DATA_ENCRYPTION_KEY INTERVALS_API_KEY; do
+          for secret in OPENROUTER_API_KEY GOOGLE_OIDC_CLIENT_SECRET AUTH_SESSION_SECRET DATA_ENCRYPTION_KEY INTERVALS_API_KEY; do
             out="$(gcloud secrets versions list "${secret}" \
               --project="${GCP_PROJECT}" \
               --filter='state=ENABLED' --format='value(name)' --limit=1 2>&1 || true)"
@@ -622,9 +626,10 @@ jobs:
           echo "prev_revision=${prev_revision}" >> "$GITHUB_OUTPUT"
           echo "url=${existing_url}" >> "$GITHUB_OUTPUT"
 
-      # Cloud Run v2 3-container pod, shared localhost namespace. The first
-      # container (coach-web) is the ingress container; sidecars are reachable
-      # on localhost only. /data is an in-memory (tmpfs) per-instance scratch
+      # Cloud Run v2 2-container pod (MADR-0033/#443), shared localhost
+      # namespace. The first container (coach-web) is the ingress container;
+      # the sidecar is reachable on localhost only. /data is an in-memory
+      # (tmpfs) per-instance scratch
       # volume (MADR-0021); scaling is min=0 / max=1; the request timeout is
       # raised to the 3600 s maximum so long agent SSE streams are not cut by
       # the 300 s Cloud Run default (bound documented in docs/admin_guide.md).
@@ -639,7 +644,6 @@ jobs:
         env:
           COACH_WEB_REF: ${{ steps.resolve.outputs.ref }}
           COACH_MCP_REF: ${{ steps.sidecars.outputs.coach_mcp_ref }}
-          GITHUB_MCP_REF: ${{ steps.sidecars.outputs.github_mcp_ref }}
           EXISTING_URL: ${{ steps.pre.outputs.url }}
           OIDC_CLIENT_ID: ${{ vars.GOOGLE_OIDC_CLIENT_ID }}
         run: |
@@ -680,7 +684,7 @@ jobs:
               cloud.googleapis.com/location: ${GCP_REGION}
             annotations:
               run.googleapis.com/ingress: all
-              run.googleapis.com/description: Coach Web 3-container pod (MADR-0027, #316)
+              run.googleapis.com/description: Coach Web 2-container pod (MADR-0027, #316; MADR-0033)
           spec:
             template:
               metadata:
@@ -703,8 +707,6 @@ jobs:
                     value: '*'
                   - name: COACH_MCP_URL
                     value: http://localhost:8000/sse
-                  - name: GITHUB_MCP_URL
-                    value: http://localhost:8001/
                   - name: TRUSTED_HOSTS
                     value: '${trusted_hosts}'
                   - name: CORS_ORIGINS
@@ -789,37 +791,6 @@ jobs:
                   startupProbe:
                     tcpSocket:
                       port: 8000
-                    initialDelaySeconds: 5
-                    periodSeconds: 5
-                    failureThreshold: 36
-                - name: github-mcp
-                  image: ${GITHUB_MCP_REF}
-                  # K8s semantics: 'command' REPLACES the image ENTRYPOINT
-                  # (/server/github-mcp-server). The compose 'command:' list
-                  # is args-to-entrypoint, so it maps to 'args' here — a
-                  # 'command: [http, ...]' made Cloud Run exec a binary named
-                  # 'http' (issue #316, revision coach-web-00001-qnn).
-                  args:
-                  - http
-                  - --port
-                  - '8001'
-                  - --listen-host
-                  - 0.0.0.0
-                  env:
-                  - name: GITHUB_PERSONAL_ACCESS_TOKEN
-                    valueFrom:
-                      secretKeyRef:
-                        name: GITHUB_TOKEN
-                        key: latest
-                  - name: GITHUB_TOOLSETS
-                    value: default
-                  resources:
-                    limits:
-                      cpu: 1000m
-                      memory: 512Mi
-                  startupProbe:
-                    tcpSocket:
-                      port: 8001
                     initialDelaySeconds: 5
                     periodSeconds: 5
                     failureThreshold: 36
@@ -1006,11 +977,13 @@ jobs:
       #     Amendment 0001 finding (a deployer-controlled or foreign runtime
       #     identity);
       #   - the env secretKeyRef surface must be EXACTLY the rendered wiring
-      #     (6 secrets, per-container): coach-web → OPENROUTER_API_KEY,
+      #     (5 secrets, per-container; count amended 6 → 5 by Amendment 0006 /
+      #     MADR-0033 C5): coach-web → OPENROUTER_API_KEY,
       #     GOOGLE_OIDC_CLIENT_SECRET, AUTH_SESSION_SECRET, DATA_ENCRYPTION_KEY;
-      #     coach-mcp → INTERVALS_API_KEY; github-mcp → GITHUB_TOKEN exposed
-      #     as GITHUB_PERSONAL_ACCESS_TOKEN — any rogue-revision edit of the
-      #     wiring (the R1 escalation path, issue #390) fails the run.
+      #     coach-mcp → INTERVALS_API_KEY — any rogue-revision edit of the
+      #     wiring (the R1 escalation path, issue #390) fails the run. A
+      #     re-appearing github-mcp container or GITHUB_TOKEN wiring is a
+      #     D4 violation (MADR-0033 Amendment 0006).
       # The ruling's invoker-set assertion is subsumed by the #396 C1 gate
       # above (invoker set == exactly the IAP service agent — a strictly
       # stronger check) and is deliberately NOT duplicated here.
@@ -1033,7 +1006,6 @@ jobs:
                   "DATA_ENCRYPTION_KEY": "DATA_ENCRYPTION_KEY",
               },
               "coach-mcp": {"INTERVALS_API_KEY": "INTERVALS_API_KEY"},
-              "github-mcp": {"GITHUB_PERSONAL_ACCESS_TOKEN": "GITHUB_TOKEN"},
           }
           failed = False
           sa = spec.get("serviceAccountName", "")
@@ -1053,7 +1025,7 @@ jobs:
               failed = True
           if failed:
               sys.exit(1)
-          print("D4 verified: serving identity is the runtime SA and the 6-secret per-container secretKeyRef wiring is unchanged.")
+          print("D4 verified: serving identity is the runtime SA and the 5-secret per-container secretKeyRef wiring is unchanged (2-container pod, MADR-0033).")
           '
 
       # C4 (#396 — cyber sign-off condition, #317 comment 7059788814):
@@ -1061,7 +1033,7 @@ jobs:
       # runtime SA — required to set serviceAccountName, and harmless ONLY
       # while no principal can mint tokens for that identity: the moment a
       # token-minting grant appears on coach-web-runtime, actAs becomes a
-      # direct read path to all 6 app secrets (#317 C4; the denial path was
+      # direct read path to all 5 app secrets (#317 C4; the denial path was
       # demonstrated live in #317). Assert the runtime-SA policy grants NO
       # token-minting role (roles/iam.serviceAccountTokenCreator /
       # ...AccessTokenCreator / ...OpenIdTokenCreator) to ANY principal.
@@ -1095,7 +1067,7 @@ jobs:
                   continue
               violations.extend(role + " -> " + m for m in members if m != platform)
           if violations:
-              print("::error::C4 violation: token-minting grants exist on " + os.environ["RUNTIME_SA"] + " — the holder(s) can mint access/ID tokens for the runtime identity, turning the deployer actAs bridge into a direct read path to all 6 secrets: " + "; ".join(violations) + " (#317 C4; remove the grant(s), docs/admin_guide.md → Production deploy lane).")
+              print("::error::C4 violation: token-minting grants exist on " + os.environ["RUNTIME_SA"] + " — the holder(s) can mint access/ID tokens for the runtime identity, turning the deployer actAs bridge into a direct read path to all 5 runtime secrets: " + "; ".join(violations) + " (#317 C4; remove the grant(s), docs/admin_guide.md → Production deploy lane).")
               sys.exit(1)
           if platform_only:
               print("C4 note: a token-minting role is held ONLY by the platform Cloud Run service agent (explicitly excluded — Cloud Run runtime-identity mechanism; flagged for @cyber-security verification, #396).")
@@ -1566,7 +1538,6 @@ jobs:
             echo "| Service URL | ${SMOKE_URL} |"
             echo "| coach-web image | ${{ steps.resolve.outputs.ref }} |"
             echo "| coach-mcp image | ${{ steps.sidecars.outputs.coach_mcp_ref }} |"
-            echo "| github-mcp image | ${{ steps.sidecars.outputs.github_mcp_ref }} |"
             echo "| Landing URL | ${LANDING_URL} |"
             echo "| coach-web-landing image | ${{ steps.resolve-landing.outputs.ref }} |"
             echo "| Serving revision | ${revision} |"

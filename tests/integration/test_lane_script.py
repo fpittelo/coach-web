@@ -27,7 +27,7 @@ import pytest
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
-SERVICES = ("coach-web", "coach-mcp", "github-mcp")
+SERVICES = ("coach-web", "coach-mcp")
 LANE_PORTS = {"dev": 8100, "qa": 8200}
 
 
@@ -41,7 +41,7 @@ def _ps_entries(health_by_service: dict[str, str]) -> list[dict[str, str]]:
 
 HEALTHY_PS = _ps_entries({})
 UNHEALTHY_PS = _ps_entries({"coach-mcp": "starting"})
-INCOMPLETE_PS = [entry for entry in HEALTHY_PS if entry["Service"] != "github-mcp"]
+INCOMPLETE_PS = [entry for entry in HEALTHY_PS if entry["Service"] != "coach-mcp"]
 
 SHIM_DOCKER_SOURCE = '''#!/usr/bin/env python3
 """Test shim for the docker CLI: records argv, emits canned compose output."""
@@ -304,7 +304,7 @@ class TestLaneLifecycle:
         )
         assert result.returncode != 0
         assert "service set mismatch" in result.stderr
-        assert "github-mcp" in result.stderr
+        assert "coach-mcp" in result.stderr
 
     def test_up_fails_fast_when_lane_env_file_is_missing(self, shim: LaneShim) -> None:
         """A missing lane env file fails before any docker invocation."""

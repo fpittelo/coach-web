@@ -49,13 +49,11 @@ def real_publisher(host_ip: str, published_port: int, target_port: int = 8000) -
 def compose_stream(
     coach_web: list[dict[str, Any]] | None = None,
     coach_mcp: list[dict[str, Any]] | None = None,
-    github_mcp: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build a compose ps stream for the three lane services (real names)."""
+    """Build a compose ps stream for the two lane services (real names)."""
     return [
         {"Service": "coach-web", "Publishers": coach_web or []},
         {"Service": "coach-mcp", "Publishers": coach_mcp or []},
-        {"Service": "github-mcp", "Publishers": github_mcp or []},
     ]
 
 
@@ -156,7 +154,6 @@ class TestIssue138Scenario:
         return compose_stream(
             coach_web=[real_publisher("127.0.0.1", 8100)],
             coach_mcp=[phantom_publisher(8000)],
-            github_mcp=[phantom_publisher(8001)],
         )
 
     def test_clean_host_with_phantom_sidecars_passes(self, checker: ModuleType) -> None:
@@ -175,7 +172,6 @@ class TestIssue138Scenario:
         entries = compose_stream(
             coach_web=[real_publisher("127.0.0.1", 8100)],
             coach_mcp=[real_publisher("0.0.0.0", 8000)],
-            github_mcp=[phantom_publisher(8001)],
         )
         payload = "\n".join(json.dumps(entry) for entry in entries)
         result = run_checker(payload, WEB_SERVICE)
@@ -219,7 +215,6 @@ class TestParseEntries:
         assert [entry["Service"] for entry in entries] == [
             "coach-web",
             "coach-mcp",
-            "github-mcp",
         ]
 
     def test_parses_single_array(self, checker: ModuleType) -> None:
@@ -229,7 +224,6 @@ class TestParseEntries:
         assert [entry["Service"] for entry in entries] == [
             "coach-web",
             "coach-mcp",
-            "github-mcp",
         ]
 
     def test_parses_single_object(self, checker: ModuleType) -> None:

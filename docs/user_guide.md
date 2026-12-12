@@ -153,7 +153,7 @@ See the [Admin Guide](admin_guide.md) for Docker and CI/CD deployment instructio
 | Problem | Solution |
 |:---|:---|
 | **Dashboard shows blank cards** | Check that the Coach MCP server is running at `COACH_MCP_URL` |
-| **Plans tab is empty** | Verify `GITHUB_TOKEN` has `repo:read` scope and the `coach` repo has issues with `agent::coach` label |
+| **Plans tab is empty** | Plan storage is local and durable (encrypted SQLite + GCS snapshots, MADR-0032) — check the agent produced and you approved a plan; the retired GitHub plan-issue source no longer feeds this tab |
 | **Chat doesn't respond** | Ensure the MCP server is running with `MCP_TRANSPORT=streamable_http` |
 | **Charts not rendering** | Refresh the page; Plotly requires a modern browser (Chrome, Firefox, Safari, Edge) |
 

@@ -384,9 +384,7 @@ class TestSnapshotGuards:
 # --------------------------------------------------------------------------- #
 
 
-def _ps(
-    *, health: str = "healthy", services: tuple[str, ...] = ("coach-web", "coach-mcp", "github-mcp")
-) -> str:
+def _ps(*, health: str = "healthy", services: tuple[str, ...] = ("coach-web", "coach-mcp")) -> str:
     """A `docker compose ps -a --format json` payload for *services*."""
     return json.dumps(
         [{"Service": name, "Health": health, "State": "running"} for name in services]
@@ -397,12 +395,12 @@ HEALTHZ_OK = json.dumps({"status": "healthy", "service": "coach-web", "version":
 
 
 class TestHealthGate:
-    """Step 7: 3/3 healthy **and** /healthz on the release version (AC3)."""
+    """Step 7: 2/2 healthy **and** /healthz on the release version (AC3)."""
 
-    def test_three_healthy_services_on_the_release_version_pass(self) -> None:
+    def test_both_services_healthy_on_the_release_version_pass(self) -> None:
         passed, detail = CORE.health_gate(ps_json=_ps(), healthz_json=HEALTHZ_OK, tag="v0.14.0")
         assert passed is True
-        assert "3/3" in detail
+        assert "2/2" in detail
         assert "0.14.0" in detail
 
     def test_json_lines_form_is_accepted(self) -> None:
@@ -417,9 +415,9 @@ class TestHealthGate:
     @pytest.mark.parametrize(
         ("ps_json", "healthz_json", "tag"),
         [
-            (_ps(services=("coach-web", "coach-mcp")), HEALTHZ_OK, "v0.14.0"),
+            (_ps(services=("coach-web",)), HEALTHZ_OK, "v0.14.0"),
             (
-                _ps(services=("coach-web", "coach-mcp", "github-mcp", "extra")),
+                _ps(services=("coach-web", "coach-mcp", "extra")),
                 HEALTHZ_OK,
                 "v0.14.0",
             ),
@@ -446,17 +444,17 @@ class TestHealthGate:
 
 
 class TestLaneHealthSignal:
-    """#345: the no-change tick measures the exact 3/3 set instead of assuming it."""
+    """#345: the no-change tick measures the exact 2/2 set instead of assuming it."""
 
-    def test_a_complete_healthy_set_passes_with_the_3_3_verdict(self) -> None:
+    def test_a_complete_healthy_set_passes_with_the_2_2_verdict(self) -> None:
         ok, detail = CORE.services_healthy(_ps())
         assert ok is True
-        assert "3/3" in detail
+        assert "2/2" in detail
 
     @pytest.mark.parametrize(
         "payload",
         [
-            _ps(services=("coach-web", "coach-mcp")),  # a sidecar disappeared at runtime
+            _ps(services=("coach-web",)),  # the sidecar disappeared at runtime
             _ps(services=("coach-web", "coach-mcp", "extra")),
             _ps(health="starting"),
             _ps(health="unhealthy"),
@@ -947,7 +945,7 @@ def healed() -> bool:
 
     Models the #345 incident: before the heal the lane is degraded (a service is
     missing or unhealthy, steered by PROD_UPDATE_PS_SERVICES / PROD_UPDATE_HEALTH);
-    after the idempotent `up` recreated it, the same `ps` reports 3/3 healthy.
+    after the idempotent `up` recreated it, the same `ps` reports 2/2 healthy.
     """
     return bool(HEAL_MARKER) and os.path.exists(HEAL_MARKER)
 
@@ -972,12 +970,12 @@ if args[:1] == ["compose"]:
     rest = args[index + 1 :]
     if verb == "ps":
         if healed():
-            names = ("coach-web", "coach-mcp", "github-mcp")
+            names = ("coach-web", "coach-mcp")
             health = "healthy"
         else:
             names = tuple(
                 os.environ.get(
-                    "PROD_UPDATE_PS_SERVICES", "coach-web,coach-mcp,github-mcp"
+                    "PROD_UPDATE_PS_SERVICES", "coach-web,coach-mcp"
                 ).split(",")
             )
             health = os.environ.get("PROD_UPDATE_HEALTH", "healthy")
@@ -1643,10 +1641,11 @@ class TestLaneTicks:
 
     Root cause of the v0.14.0 incident: the no-change branch returned before any
     ``dc ps``, so a sidecar that disappeared after the swap ran the lane 2/3 for
-    ~20 minutes unnoticed. These tests pin the new behaviour: every no-change tick
-    measures the exact 3/3 set, a degraded set triggers exactly ONE bounded
-    self-heal with the idempotent project-scoped ``up -d`` (no image pull), and a
-    lane that does not recover is recorded as ``degraded`` — never ``success``.
+    ~20 minutes unnoticed (3-container era). These tests pin the behaviour: every
+    no-change tick measures the exact 2/2 set, a degraded set triggers exactly
+    ONE bounded self-heal with the idempotent project-scoped ``up -d`` (no image
+    pull), and a lane that does not recover is recorded as ``degraded`` — never
+    ``success``.
     """
 
     def test_a_healthy_lane_no_change_tick_is_healthy_without_recreate(
@@ -1665,12 +1664,12 @@ class TestLaneTicks:
     def test_a_missing_service_is_healed_once_without_a_pull(
         self, sandbox: ProdUpdateSandbox
     ) -> None:
-        """The v0.14.0 shape: github-mcp gone, the lane reports 2/3."""
+        """The #345 shape: coach-mcp gone, the lane reports 1/2."""
         sandbox.write_env_file(DIGEST_A)
         result = sandbox.run(
             extra_env={
                 "PROD_UPDATE_DIGEST": DIGEST_A,
-                "PROD_UPDATE_PS_SERVICES": "coach-web,coach-mcp",
+                "PROD_UPDATE_PS_SERVICES": "coach-web",
                 "PROD_UPDATE_HEAL_MARKER": str(sandbox.heal_marker),
             }
         )
@@ -1723,7 +1722,7 @@ class TestLaneTicks:
         result = sandbox.run(
             extra_env={
                 "PROD_UPDATE_DIGEST": DIGEST_A,
-                "PROD_UPDATE_PS_SERVICES": "coach-web,coach-mcp",
+                "PROD_UPDATE_PS_SERVICES": "coach-web",
                 "PROD_UPDATE_UP_OK": "0",
             }
         )

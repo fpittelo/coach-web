@@ -7,8 +7,8 @@
 #      a clear message when a lane image is absent from GHCR (qa/prod lanes
 #      pull CI-built release artifacts; the dev lane builds coach-web locally
 #      so only its sidecars are checked)
-#   3. the expected service set (coach-web, coach-mcp, github-mcp) is PRESENT
-#      and all three services turn healthy — `docker compose ps -a` is used so
+#   3. the expected service set (coach-web, coach-mcp) is PRESENT
+#      and both services turn healthy — `docker compose ps -a` is used so
 #      a crashed/exited sidecar cannot be silently absent from the gate
 #   4. coach-web /health responds with the expected payload
 #   5. coach-web / serves the SPA
@@ -131,7 +131,7 @@ done
 log "Asserting lane env file permissions (mode 600)..."
 if ! python3 "${PROJECT_DIR}/scripts/preflight_env_permissions_check.py" "${LANE_ENV_FILES[@]}"; then
     error "Lane env file permissions are too permissive (must be mode 600)."
-    error "These files carry OPENROUTER_API_KEY, GITHUB_TOKEN, INTERVALS_API_KEY and AUTH_SESSION_SECRET."
+    error "These files carry OPENROUTER_API_KEY, INTERVALS_API_KEY and AUTH_SESSION_SECRET."
     error "Fix: chmod 600 .env.dev .env.qa .env.prod   # every lane env file listed above"
     exit 1
 fi
@@ -195,7 +195,7 @@ while [[ "${seconds_waited}" -lt "${MAX_WAIT_SECONDS}" ]]; do
 import json
 import sys
 
-EXPECTED_SERVICES = {"coach-web", "coach-mcp", "github-mcp"}
+EXPECTED_SERVICES = {"coach-web", "coach-mcp"}
 
 raw = sys.stdin.read().strip()
 entries = []
@@ -235,7 +235,7 @@ sys.exit(0)
 done
 
 if [[ "${all_healthy}" != "true" ]]; then
-    error "The expected service set (coach-web, coach-mcp, github-mcp) did not become healthy within ${MAX_WAIT_SECONDS}s"
+    error "The expected service set (coach-web, coach-mcp) did not become healthy within ${MAX_WAIT_SECONDS}s"
     error "A crashed or absent sidecar fails this gate: 'docker compose ps -a' below lists every container, including exited ones."
     dc ps -a || true
     dc logs --tail 50 || true
