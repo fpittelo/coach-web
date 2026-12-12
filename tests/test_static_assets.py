@@ -2228,7 +2228,7 @@ class TestFloatingComposerContract:
         greeting_at = html.index('<div class="empty-state"')
         greeting = html[greeting_at : html.index('x-for="chip in starterChips"', greeting_at)]
 
-        assert 'x-show="messages.length === 0 && pendingDebriefs.length === 0"' in greeting
+        assert 'x-show="messages.length === 0 && !quickRateNudge"' in greeting
 
     def test_greeting_line_is_bound_via_x_text_only(self) -> None:
         """AC 1.2: the salutation is plain x-text — no new HTML path (ADR-006 §9)."""
@@ -2278,7 +2278,9 @@ class TestFloatingComposerContract:
         # merged #362 admin settings endpoints the settings modal consumes;
         # #351 adds the merged #349 conversation-memory triple (rehydrate,
         # archive, purge — no new server surface); #477 adds the persisted
-        # nudge-dismissal write the existing × button consumes.
+        # nudge-dismissal write the existing × button consumes; #478 adds the
+        # dedicated non-LLM quick-rate save and the S2 bulk dismissal the
+        # compact bar wires (`+N older`).
         endpoints = set(re.findall(r'fetch\("([^"]+)"', script))
         assert endpoints <= {
             "/api/agent/stream",
@@ -2286,8 +2288,10 @@ class TestFloatingComposerContract:
             "/api/week/approve",
             "/api/periodization/approve",
             "/api/debrief",
+            "/api/debrief/quick-rate",
             "/api/debrief/pending",
             "/api/debrief/nudge/dismiss",
+            "/api/debrief/nudge/dismiss-all",
             "/api/objectives",
             "/api/admin/agent-settings",
             "/api/conversation",
@@ -2539,7 +2543,7 @@ class TestOnboardingEmptyStateContract:
 
         # The block is the empty-transcript onboarding state, suppressed
         # while a pending-debrief banner is active (AC 1.2, #207).
-        assert 'x-show="messages.length === 0 && pendingDebriefs.length === 0"' in empty
+        assert 'x-show="messages.length === 0 && !quickRateNudge"' in empty
         # Hero monogram mark — the coach avatar of the greeting.
         assert 'class="monogram monogram--hero"' in empty
         assert 'aria-hidden="true"' in empty
@@ -3779,6 +3783,12 @@ class TestDebriefUiContract:
         card_at = html.index(self.RPE_CARD_TEMPLATE)
         return html[card_at : html.index("</article>", card_at)]
 
+    def _bar_block(self) -> str:
+        """The quick-rate bar markup (from its container to the composer form)."""
+        html = self._html()
+        bar_at = html.index('class="quick-rate"')
+        return html[bar_at : html.index('class="composer"', bar_at)]
+
     # --- state pair & card pinning -------------------------------------------
 
     def test_rpe_state_pair_is_declared_once(self) -> None:
@@ -3953,37 +3963,82 @@ class TestDebriefUiContract:
         assert 'role="status"' in card
         assert "rpeApproval.message" in card
 
-    # --- pending-debrief banner (#165 component 4, MADR-0010) -------------------
+    # --- quick-rate bar (#478, epic #474 S3) -------------------------------------
 
-    def test_pending_banner_sits_between_the_error_banner_and_the_composer(
-        self,
-    ) -> None:
-        """The banner markup lives in the composer slot, after the error banner."""
+    def test_quick_rate_bar_sits_between_the_error_banner_and_the_composer(self) -> None:
+        """The bar markup lives in the composer slot, after the error banner."""
         html = self._html()
         error_at = html.index('class="error-banner"')
-        banner_at = html.index('class="pending-banner"')
+        bar_at = html.index('class="quick-rate"')
         composer_at = html.index('class="composer"')
 
-        assert error_at < banner_at < composer_at
+        assert error_at < bar_at < composer_at
 
-    def test_pending_banner_is_a_passive_status_region(self) -> None:
-        """The banner is role=status (announces on populate) and non-blocking."""
+    def test_quick_rate_bar_is_a_passive_status_region(self) -> None:
+        """The bar is role=status (announces on populate) and non-blocking."""
+        block = self._bar_block()
+
+        assert 'role="status"' in block
+
+    def test_quick_rate_bar_drops_the_retired_boilerplate(self) -> None:
+        """AC1: no "Pending debrief:" / "not yet rated." phrasing remains."""
         html = self._html()
-        banner_at = html.index('class="pending-banner"')
-        banner = html[banner_at : html.index("</template>", banner_at)]
 
-        assert 'role="status"' in banner
+        assert "Pending debrief:" not in html
+        assert "not yet rated." not in html
+        assert "pending-banner" not in html
 
-    def test_pending_banner_renders_metadata_only(self) -> None:
-        """The banner binds session title + key — never notes or RPE (nLPD)."""
-        html = self._html()
-        banner_at = html.index('class="pending-banner"')
-        banner = html[banner_at : html.index("</template>", banner_at)]
+    def test_quick_rate_bar_is_one_compact_row(self) -> None:
+        """AC1: a single row (~40px desktop) that wraps responsively on mobile."""
+        css = self._css()
+        rule = _rule_block(css, ".quick-rate")
 
-        assert "item.session_title" in banner
-        assert "item.plan_session_key" in banner
+        assert "display: flex" in rule
+        assert "flex-wrap: wrap" in rule
+        assert "min-height: 2.5rem" in rule  # 40px at the 16px root size
 
-    def test_init_fetches_the_pending_list_once(self) -> None:
+    def test_quick_rate_bar_renders_the_memory_anchor(self) -> None:
+        """AC2: relative date + concise title + key metric (planned load)."""
+        block = self._bar_block()
+        script = self._script()
+
+        assert "relativeDayLabel(quickRateNudge.plan_session_key)" in block
+        assert "quickRateNudge.session_title" in block
+        assert "quickRateNudge.planned_tss" in block
+        # Relative labels are a single pure client helper ("Yesterday" etc.).
+        label = _rule_block(script, "relativeDayLabel(key)")
+        assert '"Yesterday"' in label
+
+    def test_quick_rate_bar_renders_the_rating_chips(self) -> None:
+        """AC2: Easy / On target / Tough / Wrecked + Skipped, all one click."""
+        block = self._bar_block()
+        script = self._script()
+
+        assert 'x-for="chip in quickRateChips"' in block
+        assert '@click="quickRate(chip.rating)"' in block
+        assert '@click="skipQuickRate()"' in block
+        assert "Skipped" in block
+        chips_at = script.index("quickRateChips: [")
+        chips = script[chips_at : script.index("],", chips_at)]
+        for label in ("Easy", "On target", "Tough", "Wrecked"):
+            assert label in chips, label
+
+    def test_quick_rate_bar_carries_the_overflow_and_dismiss_controls(self) -> None:
+        """AC2: `+N older` when a remainder exists, and the `×` dismissal."""
+        block = self._bar_block()
+
+        assert "quickRateRemaining > 0" in block
+        assert "' older'" in block
+        assert '@click="skipAllNudges()"' in block
+        # Review #485: the bulk action dismisses the WHOLE pending set —
+        # including the nudge on screen and the stale backlog — so the label
+        # must say so (an honest affordance, never "older" only).
+        assert 'aria-label="Dismiss all pending debrief reminders (including this one)"' in block
+        assert "including this one" in block
+        assert 'aria-label="Dismiss quick-rate reminder"' in block
+        assert "dismissPendingDebrief(quickRateNudge.plan_session_key)" in block
+
+    def test_init_fetches_the_nudge_once(self) -> None:
         """init() calls loadPendingDebriefs — the only non-SSE data path (#165)."""
         init = _rule_block(self._script(), "init()")
 
@@ -3991,15 +4046,17 @@ class TestDebriefUiContract:
 
     def test_load_pending_debriefs_fetches_the_derivation_endpoint(self) -> None:
         """The loader GETs /api/debrief/pending and stores the bounded nudge."""
-        load = _rule_block(self._script(), "loadPendingDebriefs()")
+        script = self._script()
+        load = _rule_block(script, "loadPendingDebriefs()")
+        apply = _rule_block(script, "applyDebriefNudge(body)")
 
         assert 'fetch("/api/debrief/pending"' in load
-        assert "this.pendingDebriefs = " in load
-        # #476 AC4 wire pin: the bounded payload's primary_nudge feeds the
-        # banner — a silent revert to the retired `body.pending` array (which
-        # would render ZERO nudges and break AC1) fails here.
-        assert "body.primary_nudge" in load
-        assert "body.pending" not in load
+        assert "applyDebriefNudge(body)" in load
+        # #476 AC4 / #478 AC2 wire pin: the bounded payload's primary_nudge
+        # feeds the bar — a silent revert to the retired `body.pending` array
+        # (which would render ZERO nudges and break AC1) fails here.
+        assert "body.primary_nudge" in apply
+        assert "body.pending" not in apply
 
     def test_load_pending_debriefs_degrades_to_silence(self) -> None:
         """Failures (401, transport) never surface an error banner (MADR-0010)."""
@@ -4007,47 +4064,119 @@ class TestDebriefUiContract:
 
         assert "this.errorBanner" not in load
 
-    def test_pending_banner_log_it_prefills_never_auto_sends(self) -> None:
-        """LOG IT prefills the composer and focuses it (PO Q8 — never auto-send)."""
-        prefill = _rule_block(self._script(), "prefillDebrief(item)")
+    def test_quick_rate_chip_posts_the_fast_endpoint(self) -> None:
+        """AC3: the chip saves through the dedicated non-LLM endpoint."""
+        rate = _rule_block(self._script(), "quickRate(rating)")
 
-        assert "this.input = " in prefill
-        assert "this.$refs.composer.focus()" in prefill
-        assert "this.send()" not in prefill
+        assert 'fetch("/api/debrief/quick-rate"' in rate
+        assert 'method: "POST"' in rate
+        assert "plan_session_key: " in rate
+        assert "rating: rating" in rate
+        # The response carries the next bounded payload: one round trip.
+        assert "applyDebriefNudge(body.next_nudge)" in rate
+        # A chip click is a save, never a chat turn.
+        assert "this.send(" not in rate
 
-    def test_pending_banner_dismiss_persists_server_side(self) -> None:
-        """The × button posts to the dismissal endpoint (#477) and hides locally.
+    def test_quick_rate_discuss_affordance_is_single_click_and_non_blocking(self) -> None:
+        """AC4: an anomaly offers discuss-with-coach — prefill, never auto-send."""
+        rate = _rule_block(self._script(), "quickRate(rating)")
+        discuss = _rule_block(self._script(), "discussWithCoach()")
 
-        The optimistic local filter keeps the banner responsive; the
-        server-side write is what makes the dismissal survive a reload
-        (#477 AC1/AC2). A failure keeps the passive posture (no error
-        banner) — the reminder may reappear on the next load.
-        """
+        assert "body.discuss_with_coach" in rate
+        assert "this.input =" in discuss
+        assert "this.$refs.composer.focus()" in discuss
+        assert "this.send(" not in discuss
+        block = self._bar_block()
+        assert "quickRateDiscuss" in block
+        assert '@click="discussWithCoach()"' in block
+
+    def test_quick_rate_discuss_affordance_is_dismissible(self) -> None:
+        """Review #485: the affordance never sticks — dismiss or send clears it."""
+        block = self._bar_block()
+        dismiss = _rule_block(self._script(), "dismissQuickRateDiscuss()")
+        send = _rule_block(self._script(), "send()")
+
+        assert '@click="dismissQuickRateDiscuss()"' in block
+        assert 'aria-label="Dismiss discuss suggestion"' in block
+        assert "this.quickRateDiscuss = false" in dismiss
+        assert "this.quickRateDiscuss = false" in send
+
+    def test_quick_rate_failure_surfaces_a_minimal_inline_error(self) -> None:
+        """Review #485: a failed save is visible inline — never a silent no-op."""
+        script = self._script()
+        rate = _rule_block(script, "quickRate(rating)")
         html = self._html()
-        banner_at = html.index('class="pending-banner"')
-        banner = html[banner_at : html.index("</template>", banner_at)]
 
-        assert 'aria-label="Dismiss pending debrief reminder"' in banner
+        assert 'class="quick-rate-error"' in html
+        assert 'x-text="quickRateError"' in html
+        assert "this.quickRateError = " in rate
+        assert 'this.quickRateError = ""' in _rule_block(script, "applyDebriefNudge(body)")
+        # Still passive: the global error banner is never used for this.
+        assert "this.errorBanner" not in rate
+
+    def test_quick_rate_skipped_posts_the_single_dismissal(self) -> None:
+        """Skipped reuses the S2 dismissal endpoint and advances the bar."""
+        skip = _rule_block(self._script(), "skipQuickRate()")
         dismiss = _rule_block(self._script(), "dismissPendingDebrief(key)")
+
+        assert "dismissPendingDebrief(" in skip
         assert 'fetch("/api/debrief/nudge/dismiss"' in dismiss
         assert 'method: "POST"' in dismiss
-        assert "this.pendingDebriefs" in dismiss
+        assert "this.quickRateNudge = null" in dismiss
         assert "this.errorBanner" not in dismiss
+        assert "this.loadPendingDebriefs()" in dismiss
 
-    def test_pending_debriefs_state_is_declared(self) -> None:
-        """The pendingDebriefs list is declared once in the Alpine state."""
+    def test_quick_rate_overflow_clears_the_backlog_via_dismiss_all(self) -> None:
+        """The `+N older` control wires S2's bulk dismissal (no list to expand)."""
+        skip_all = _rule_block(self._script(), "skipAllNudges()")
+
+        assert 'fetch("/api/debrief/nudge/dismiss-all"' in skip_all
+        assert 'method: "POST"' in skip_all
+        assert "this.quickRateNudge = null" in skip_all
+        assert "this.errorBanner" not in skip_all
+
+    def test_composer_focus_and_send_step_the_bar_aside(self) -> None:
+        """AC5: focusing the input or sending hides the bar (typing unobstructed)."""
+        html = self._html()
+        block = self._bar_block()
         script = self._script()
 
-        assert script.count("pendingDebriefs: []") == 1
+        assert '@focus="composerFocused = true"' in html
+        assert '@blur="composerFocused = false"' in html
+        assert "!composerFocused" in block
+        assert "!quickRateSuppressed" in block
+        assert "this.quickRateSuppressed = true" in _rule_block(script, "send()")
+        # Review #485: the disabled-while-streaming textarea can skip blur —
+        # the flag is recomputed from the DOM whenever a payload arrives.
+        assert "document.activeElement === composer" in _rule_block(
+            script, "applyDebriefNudge(body)"
+        )
+
+    def test_quick_rate_state_is_declared_once(self) -> None:
+        """The bar's state slices are declared once each in the Alpine state."""
+        script = self._script()
+
+        assert script.count("quickRateNudge: null") == 1
+        assert script.count("quickRateRemaining: 0") == 1
+        assert script.count('quickRateError: ""') == 1
+        assert script.count("composerFocused: false") == 1
+
+    def test_quick_rate_bar_keeps_exactly_one_x_html(self) -> None:
+        """The bar renders structured Pydantic-ish bindings — never raw HTML."""
+        html = self._html()
+
+        assert html.count("x-html") == 1
+        assert "x-html" not in self._bar_block()
 
     # --- stylesheet --------------------------------------------------------------
 
-    def test_pending_banner_and_stepper_are_styled_with_tokens(self) -> None:
+    def test_quick_rate_bar_and_stepper_are_styled_with_tokens(self) -> None:
         """The new components carry stylesheet rules (tokens only — hex guard)."""
         css = self._css()
 
-        assert ".pending-banner" in css
+        assert ".quick-rate" in css
         assert ".rpe-stepper" in css
+        assert "#" not in _rule_block(css, ".quick-rate")
 
 
 class TestDebriefSummaryCardContract:

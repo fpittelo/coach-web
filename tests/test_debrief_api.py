@@ -26,6 +26,7 @@ import sqlite3
 from collections.abc import AsyncIterator, Sequence
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -155,13 +156,15 @@ _DAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 
 
 def _fresh_session_draft(
-    *, days_ago: int, session_title: str, planned_tss: float
+    *, days_ago: int, session_title: str, planned_tss: float, focus: str | None = None
 ) -> WeeklyPlanDraft:
     """A one-session approved draft dated ``days_ago`` before the real clock.
 
     The nudge freshness window is measured against the endpoint's real
     ``date.today()`` clock (#476 AC2), so the nudge-policy tests anchor
     their slots to the run date instead of the fixed 2026-10-05 fixture week.
+    ``focus`` renders the day row's Focus/Zones cell — the prescribed
+    intensity the quick-rate anomaly rubric reads (#478 AC4).
     """
     day_date = date.today() - timedelta(days=days_ago)
     return _week_draft(
@@ -171,6 +174,7 @@ def _fresh_session_draft(
                 day_of_week=_DAY_NAMES[day_date.weekday()],
                 date=day_date.isoformat(),
                 session_title=session_title,
+                focus=focus,
                 planned_tss=planned_tss,
             )
         ],
@@ -186,10 +190,11 @@ def _seed_fresh_session(
     days_ago: int,
     session_title: str = "Threshold 3x12",
     planned_tss: float = 95,
+    focus: str | None = None,
 ) -> str:
     """Seed one fresh one-session approved draft; returns its session key."""
     draft = _fresh_session_draft(
-        days_ago=days_ago, session_title=session_title, planned_tss=planned_tss
+        days_ago=days_ago, session_title=session_title, planned_tss=planned_tss, focus=focus
     )
     _seed_approved_draft(db_path, draft)
     return draft.days[0].date
@@ -213,6 +218,22 @@ def _debrief_rows(db_path: Path) -> list[tuple[int, str, str]]:
             (int(row[0]), str(row[1]), str(row[2]))
             for row in conn.execute(
                 "SELECT athlete_id, plan_session_key, rpe FROM debriefs ORDER BY id"
+            ).fetchall()
+        ]
+
+
+def _debrief_notes_tokens(db_path: Path) -> list[tuple[str, str | None]]:
+    """Return ``(plan_session_key, raw notes_encrypted)`` for every row.
+
+    The notes column stores the Fernet token (#189/#243); Fernet is
+    non-deterministic, so a byte-identical token across two writes is the
+    strongest proof that a later write never touched the athlete's notes.
+    """
+    with sqlite3.connect(db_path) as conn:
+        return [
+            (str(row[0]), None if row[1] is None else str(row[1]))
+            for row in conn.execute(
+                "SELECT plan_session_key, notes_encrypted FROM debriefs ORDER BY id"
             ).fetchall()
         ]
 
@@ -791,8 +812,10 @@ class TestGetPendingDebriefs:
 
         assert response.status_code == 200
         nudge = response.json()["primary_nudge"]
-        # The ranking signal is server-side only (AC4 wire shape, #476 review).
-        assert set(nudge) == {"plan_session_key", "session_title"}
+        # Wire shape (#478 AC2 supersedes the #476 minimal set): the key metric
+        # of the memory anchor is the C3 planned load, so the nudge exposes
+        # exactly (date, title, planned_tss) — never notes, never RPE.
+        assert set(nudge) == {"plan_session_key", "session_title", "planned_tss"}
         assert "Private note." not in response.text
 
     def test_debriefed_sessions_leave_the_pending_list(
@@ -837,6 +860,388 @@ class TestGetPendingDebriefs:
 
         assert response.status_code == 200
         assert response.json()["primary_nudge"] is not None
+
+
+class TestQuickRateEndpoint:
+    """POST /api/debrief/quick-rate — the one-click non-LLM rating path (#478).
+
+    The quick-rate bar's chips save through a DEDICATED fast endpoint that
+    bypasses the LLM entirely: no agent, no MCP hub, no Intervals.icu call.
+    The RPE is encrypted by the SAME repository path as the full check-in
+    (MADR-008 C2 — ciphertext at rest, never plaintext), the response carries
+    the recomputed bounded nudge payload so the bar advances in one round
+    trip, and the anomaly affordance is a server-computed boolean on the
+    documented prescribed-intensity rubric.
+    """
+
+    def test_quick_rate_saves_the_rating_and_advances_the_bar(self, migrated_db: Path) -> None:
+        """AC3: the chip saves, and the bar advances to the next eligible nudge."""
+        older = _seed_fresh_session(migrated_db, days_ago=2, session_title="Easy spin")
+        newest = _seed_fresh_session(migrated_db, days_ago=1, focus="Z4")
+        client = TestClient(create_app())
+
+        response = client.post(
+            "/api/debrief/quick-rate",
+            json={"plan_session_key": newest, "rating": "tough"},
+        )
+
+        assert response.status_code == 201
+        body = response.json()
+        assert body["status"] == "saved"
+        assert body["plan_session_key"] == newest
+        assert body["rpe"] == 8
+        assert body["next_nudge"]["remaining_count"] == 0
+        assert body["next_nudge"]["primary_nudge"]["plan_session_key"] == older
+
+    def test_quick_rate_on_the_only_nudge_clears_the_bar(self, migrated_db: Path) -> None:
+        """AC3: no eligible session remains → the next payload is empty."""
+        key = _seed_fresh_session(migrated_db, days_ago=1, focus="Z4")
+        client = TestClient(create_app())
+
+        response = client.post(
+            "/api/debrief/quick-rate", json={"plan_session_key": key, "rating": "on_target"}
+        )
+
+        assert response.status_code == 201
+        assert response.json()["next_nudge"] == {"primary_nudge": None, "remaining_count": 0}
+
+    def test_quick_rate_persists_the_rpe_as_ciphertext(
+        self, migrated_db: Path, encryption_key
+    ) -> None:
+        """AC3/SEC: the stored column carries a Fernet token, never the plaintext."""
+        key = _seed_fresh_session(migrated_db, days_ago=1, focus="Z4")
+        client = TestClient(create_app())
+
+        client.post("/api/debrief/quick-rate", json={"plan_session_key": key, "rating": "wrecked"})
+
+        rows = _debrief_rows(migrated_db)
+        assert [(row[0], row[1]) for row in rows] == [(DEFAULT_ATHLETE_ID, key)]
+        stored_rpe = rows[0][2]
+        assert stored_rpe != "10"
+        assert stored_rpe.startswith("gAAAA")
+        assert _stored_rpes(migrated_db) == [10]
+
+    def test_quick_rate_maps_every_chip_to_its_documented_rpe(
+        self, migrated_db: Path, encryption_key
+    ) -> None:
+        """AC2/AC3: Easy=2, On target=5, Tough=8, Wrecked=10 — pinned end to end."""
+        expected = {"easy": 2, "on_target": 5, "tough": 8, "wrecked": 10}
+        client = TestClient(create_app())
+
+        for rating, rpe in expected.items():
+            key = _seed_fresh_session(migrated_db, days_ago=1, focus="Z4")
+            response = client.post(
+                "/api/debrief/quick-rate", json={"plan_session_key": key, "rating": rating}
+            )
+            assert response.status_code == 201, rating
+            assert response.json()["rpe"] == rpe, rating
+            token = next(row[2] for row in _debrief_rows(migrated_db) if row[1] == key)
+            assert TEST_CIPHER.decrypt(token.encode("ascii")) == str(rpe).encode("utf-8"), rating
+
+    def test_quick_rate_invokes_no_llm(self, migrated_db: Path, monkeypatch) -> None:
+        """AC3: the fast endpoint never constructs the agent or the MCP hub."""
+
+        def _explode(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("quick rate must not invoke the LLM or the hub")
+
+        key = _seed_fresh_session(migrated_db, days_ago=1, focus="Z4")
+        app = create_app()
+        client = TestClient(app)
+        # The app binds its factories onto app.state at construction, so the
+        # tests patch the STATE seams the endpoints actually resolve (the
+        # #476/#477 review lesson) plus the module names for direct-call paths.
+        monkeypatch.setattr(app.state, "agent_factory", _explode)
+        monkeypatch.setattr(app.state, "hub_factory", _explode)
+        monkeypatch.setattr(coach_web.app, "MCPClientHub", _explode)
+        monkeypatch.setattr(coach_web.app, "create_agent", _explode)
+
+        response = client.post(
+            "/api/debrief/quick-rate", json={"plan_session_key": key, "rating": "easy"}
+        )
+
+        assert response.status_code == 201
+
+    def test_quick_rate_offers_discuss_on_an_endurance_divergence(self, migrated_db: Path) -> None:
+        """AC4: Z2 prescribed + Wrecked → the non-blocking discuss affordance."""
+        key = _seed_fresh_session(migrated_db, days_ago=1, focus="Endurance Z2")
+        client = TestClient(create_app())
+
+        response = client.post(
+            "/api/debrief/quick-rate", json={"plan_session_key": key, "rating": "wrecked"}
+        )
+
+        assert response.status_code == 201
+        assert response.json()["discuss_with_coach"] is True
+
+    def test_quick_rate_stays_silent_on_a_normal_rating(self, migrated_db: Path) -> None:
+        """AC4: Easy on a Z2 session offers nothing — no auto chat turn, no prompt."""
+        key = _seed_fresh_session(migrated_db, days_ago=1, focus="Endurance Z2")
+        client = TestClient(create_app())
+
+        response = client.post(
+            "/api/debrief/quick-rate", json={"plan_session_key": key, "rating": "easy"}
+        )
+
+        assert response.status_code == 201
+        assert response.json()["discuss_with_coach"] is False
+
+    def test_quick_rate_does_not_flag_a_hard_session_rated_hard(self, migrated_db: Path) -> None:
+        """AC4: a Threshold session rated Tough is expected, not an anomaly."""
+        key = _seed_fresh_session(migrated_db, days_ago=1, focus="Z4–Z5")
+        client = TestClient(create_app())
+
+        response = client.post(
+            "/api/debrief/quick-rate", json={"plan_session_key": key, "rating": "tough"}
+        )
+
+        assert response.status_code == 201
+        assert response.json()["discuss_with_coach"] is False
+
+    def test_quick_rate_never_invents_a_prescription(self, migrated_db: Path) -> None:
+        """AC4 fail-safe: a session with no zone/focus signal offers nothing."""
+        key = _seed_fresh_session(migrated_db, days_ago=1, focus=None)
+        client = TestClient(create_app())
+
+        response = client.post(
+            "/api/debrief/quick-rate", json={"plan_session_key": key, "rating": "wrecked"}
+        )
+
+        assert response.status_code == 201
+        assert response.json()["discuss_with_coach"] is False
+
+    def test_quick_rate_rejects_an_unknown_rating_with_the_generic_422(self) -> None:
+        """The rating is a closed enum — an unknown chip is a generic 422 (#142)."""
+        client = TestClient(create_app())
+
+        response = client.post(
+            "/api/debrief/quick-rate",
+            json={"plan_session_key": "2026-12-11", "rating": "brutal"},
+        )
+
+        assert response.status_code == 422
+        assert response.json() == {"detail": GENERIC_422_DETAIL}
+
+    def test_quick_rate_answers_503_without_the_key(self, migrated_db: Path, monkeypatch) -> None:
+        """SEC: no DATA_ENCRYPTION_KEY → the fixed 503 body, nothing persisted."""
+        monkeypatch.delenv("DATA_ENCRYPTION_KEY", raising=False)
+        client = TestClient(create_app())
+
+        response = client.post(
+            "/api/debrief/quick-rate",
+            json={"plan_session_key": "2026-12-11", "rating": "tough"},
+        )
+
+        assert response.status_code == 503
+        assert response.json() == ENCRYPTION_503_BODY
+        assert _debrief_count(migrated_db) == 0
+
+    def test_quick_rate_of_an_unknown_session_offers_no_prescription(
+        self, migrated_db: Path
+    ) -> None:
+        """AC4 fail-safe: a key absent from every draft resolves to no zone."""
+        client = TestClient(create_app())
+
+        response = client.post(
+            "/api/debrief/quick-rate",
+            json={"plan_session_key": "2026-12-10", "rating": "wrecked"},
+        )
+
+        assert response.status_code == 201
+        assert response.json()["discuss_with_coach"] is False
+
+    def test_quick_rate_answers_the_generic_503_on_database_failure(
+        self, migrated_db: Path, monkeypatch
+    ) -> None:
+        """A broken store answers the static persistence detail — no internals."""
+        app = create_app()
+
+        def _broken_session_factory(*args: Any, **kwargs: Any) -> Any:
+            raise SQLAlchemyError("db down")
+
+        monkeypatch.setattr(app.state, "db_session_factory", _broken_session_factory)
+        client = TestClient(app)
+
+        response = client.post(
+            "/api/debrief/quick-rate",
+            json={"plan_session_key": "2026-12-10", "rating": "tough"},
+        )
+
+        assert response.status_code == 503
+        assert response.json() == {"detail": "Service temporarily unavailable"}
+        assert "db down" not in response.text
+
+    def test_quick_rate_null_token_answers_the_fail_closed_503(
+        self, migrated_db: Path, monkeypatch
+    ) -> None:
+        """Defense-in-depth: a NULL stored RPE never echoes a bogus value."""
+        app = create_app()
+
+        async def _null_rpe_save(*args: Any, **kwargs: Any) -> Any:
+            return SimpleNamespace(plan_session_key="2026-12-10", rpe=None)
+
+        monkeypatch.setattr(coach_web.app, "save_debrief", _null_rpe_save)
+        client = TestClient(app)
+
+        response = client.post(
+            "/api/debrief/quick-rate",
+            json={"plan_session_key": "2026-12-10", "rating": "tough"},
+        )
+
+        assert response.status_code == 503
+        assert response.json() == {"detail": "Service temporarily unavailable"}
+
+    def test_quick_rate_tampered_token_answers_the_fail_closed_503(
+        self, migrated_db: Path, monkeypatch
+    ) -> None:
+        """Defense-in-depth (#243/#259 R5): an unreadable row never 500s."""
+        app = create_app()
+
+        def _raise_invalid_token(cipher: Any, token: str) -> int:
+            raise InvalidToken("tampered")
+
+        monkeypatch.setattr(coach_web.app, "decrypt_rpe", _raise_invalid_token)
+        client = TestClient(app)
+
+        response = client.post(
+            "/api/debrief/quick-rate",
+            json={"plan_session_key": "2026-12-10", "rating": "tough"},
+        )
+
+        assert response.status_code == 503
+        assert response.json() == {"detail": "Service temporarily unavailable"}
+
+    def test_quick_rate_adherence_failure_degrades_and_keeps_the_save(
+        self, migrated_db: Path, monkeypatch
+    ) -> None:
+        """The metric is best-effort on this path too: the 201 stands."""
+
+        async def _raising_upsert(*args: Any, **kwargs: Any) -> None:
+            raise SQLAlchemyError("metric store exploded")
+
+        monkeypatch.setattr("coach_web.app.upsert_week_adherence", _raising_upsert)
+        key = _seed_fresh_session(migrated_db, days_ago=1, focus="Z4")
+        client = TestClient(create_app())
+
+        response = client.post(
+            "/api/debrief/quick-rate", json={"plan_session_key": key, "rating": "tough"}
+        )
+
+        assert response.status_code == 201
+        assert response.json()["week_adherence"] is None
+        assert _debrief_count(migrated_db) == 1
+
+    def test_quick_rate_updates_the_week_adherence(self, migrated_db: Path) -> None:
+        """The quick rating is a debrief: the ISO-week metric recomputes (C3).
+
+        The exact counts are asserted (the two seeded slots may straddle an
+        ISO week boundary — the expectation is derived from the rated key's
+        own week, so the pin is deterministic on every run date).
+        """
+        other = _seed_fresh_session(migrated_db, days_ago=1, focus="Z4")
+        key = _seed_fresh_session(migrated_db, days_ago=2, session_title="Easy spin")
+        client = TestClient(create_app())
+
+        response = client.post(
+            "/api/debrief/quick-rate", json={"plan_session_key": key, "rating": "easy"}
+        )
+
+        rated_week = iso_week_key(date.fromisoformat(key))
+        planned = sum(
+            1
+            for session_key in (key, other)
+            if iso_week_key(date.fromisoformat(session_key)) == rated_week
+        )
+        assert response.status_code == 201
+        assert response.json()["week_adherence"] == {
+            "week_key": rated_week,
+            "planned_count": planned,
+            "completed_count": 1,
+            "adherence_pct": round(1 / planned * 100, 1),
+        }
+
+    def test_quick_rate_preserves_an_existing_check_ins_encrypted_notes(
+        self, migrated_db: Path, encryption_key
+    ) -> None:
+        """Review #485: a quick rating must never destroy an existing note.
+
+        The quick path carries no notes field, so re-rating a session that
+        already has a FULL check-in (stale bar, second tab, direct call) must
+        leave the stored ciphertext byte-identical while updating the RPE.
+        """
+        key = _seed_fresh_session(migrated_db, days_ago=1, focus="Z4")
+        client = TestClient(create_app())
+        saved = client.post(
+            "/api/debrief",
+            json={"plan_session_key": key, "rpe": 6, "notes": "Private note."},
+        )
+        assert saved.status_code == 201
+        before = _debrief_notes_tokens(migrated_db)
+        assert before[0][1] is not None
+        assert TEST_CIPHER.decrypt(before[0][1].encode("ascii")) == b"Private note."
+
+        response = client.post(
+            "/api/debrief/quick-rate", json={"plan_session_key": key, "rating": "tough"}
+        )
+
+        assert response.status_code == 201
+        assert response.json()["rpe"] == 8
+        # The note survives untouched (identical Fernet token, not re-encrypted).
+        assert _debrief_notes_tokens(migrated_db) == before
+        assert _stored_rpes(migrated_db) == [8]
+
+    def test_quick_rate_reads_the_latest_approved_draft_prescription(
+        self, migrated_db: Path
+    ) -> None:
+        """Review #485: a re-approved draft supersedes the earlier prescription.
+
+        The pending derivation and the coach digest key candidates on the
+        LATEST approved draft (later rows overwrite earlier ones); the anomaly
+        rubric must read the same row, otherwise the bar shows the new title
+        while the verdict still reflects the superseded focus.
+        """
+        day_date = date.today() - timedelta(days=1)
+        superseded = _week_draft(
+            week_id=iso_week_key(day_date),
+            days=[
+                _day(
+                    day_of_week=_DAY_NAMES[day_date.weekday()],
+                    date=day_date.isoformat(),
+                    session_title="Endurance ride",
+                    focus="Endurance Z2",
+                    planned_tss=40,
+                )
+            ],
+            total_tss=40,
+            hard_days=0,
+            easy_days=1,
+        )
+        latest = _week_draft(
+            week_id=iso_week_key(day_date),
+            days=[
+                _day(
+                    day_of_week=_DAY_NAMES[day_date.weekday()],
+                    date=day_date.isoformat(),
+                    session_title="Threshold 3x12",
+                    focus="Z4",
+                    planned_tss=95,
+                )
+            ],
+            total_tss=95,
+            hard_days=1,
+            easy_days=0,
+        )
+        _seed_approved_draft(migrated_db, superseded)
+        _seed_approved_draft(migrated_db, latest)
+        client = TestClient(create_app())
+
+        response = client.post(
+            "/api/debrief/quick-rate",
+            json={"plan_session_key": day_date.isoformat(), "rating": "wrecked"},
+        )
+
+        assert response.status_code == 201
+        # The latest draft prescribes Z4: a hard session rated hard is expected.
+        assert response.json()["discuss_with_coach"] is False
 
 
 class TestDebriefNudgeDismissal:
@@ -1128,13 +1533,39 @@ class TestDebriefAuth:
 
         assert response.status_code == 403
 
+    def test_quick_rate_is_behind_the_same_auth_boundary(self, monkeypatch) -> None:
+        """#478: the fast rating route gets the middleware 401/403 for free."""
+        anonymous = self._auth_client(monkeypatch, [OWNER_EMAIL])
+        unauthenticated = anonymous.post(
+            "/api/debrief/quick-rate",
+            json={"plan_session_key": "2026-10-06", "rating": "tough"},
+        )
+        assert unauthenticated.status_code == 401
+
+        monkeypatch.setenv("AUTH_ENABLED", "true")
+        intruder = self._auth_client(monkeypatch, [OWNER_EMAIL])
+        intruder.cookies.set(SESSION_COOKIE, self._session_cookie("intruder@example.com"))
+        forbidden = intruder.post(
+            "/api/debrief/quick-rate",
+            json={"plan_session_key": "2026-10-06", "rating": "tough"},
+        )
+        assert forbidden.status_code == 403
+
 
 class TestPendingDebriefDigestHook:
-    """The agent-stream greeting hook (MADR-0010, #189 AC3)."""
+    """The agent-stream greeting hook (MADR-0010, #189 AC3; TTL #478).
+
+    Since #478 the digest consumes the SAME freshness window as the inline
+    nudge (the S1-routed deferral): a stale session can no longer trigger an
+    RPE flow from the coach prompt either.
+    """
 
     def test_pending_sessions_inject_the_digest_into_the_prompt(self, migrated_db: Path) -> None:
-        """The coach system prompt gains the pending list when sessions await."""
-        _seed_approved_draft(migrated_db, _week_draft())
+        """The coach system prompt gains the fresh pending list."""
+        older = _seed_fresh_session(
+            migrated_db, days_ago=2, session_title="Easy spin", planned_tss=40
+        )
+        newest = _seed_fresh_session(migrated_db, days_ago=1)
         client = _probe_client()
 
         response = client.post("/api/agent/stream", json={"message": "Hello coach", "history": []})
@@ -1142,8 +1573,27 @@ class TestPendingDebriefDigestHook:
         assert response.status_code == 200
         prompt = _extract_token_texts(response.text)
         assert "Pending session debriefs" in prompt
-        assert "2026-10-05: Easy spin" in prompt
-        assert "2026-10-06: Threshold 3x12" in prompt
+        assert f"{older}: Easy spin" in prompt
+        assert f"{newest}: Threshold 3x12" in prompt
+
+    def test_stale_sessions_never_reach_the_coach_digest(self, migrated_db: Path) -> None:
+        """The S1-routed deferral (#478): the digest honours the 72h TTL.
+
+        Before #478 the digest used the unfiltered pending derivation, so a
+        months-old unrated session could still open the request_rpe flow.
+        Now the SAME freshness filter gates the digest and the inline nudge.
+        (The cross-thread HISTORY brief may still recall the session as an
+        open action — a documented continuity surface, not a nudge prompt.)
+        """
+        stale_key = _seed_fresh_session(migrated_db, days_ago=9, session_title="Stale ride")
+        client = _probe_client()
+
+        response = client.post("/api/agent/stream", json={"message": "Hello coach", "history": []})
+
+        assert response.status_code == 200
+        prompt = _extract_token_texts(response.text)
+        assert "Pending session debriefs" not in prompt
+        assert f"- {stale_key}: Stale ride" not in prompt
 
     def test_no_pending_sessions_leave_the_prompt_unchanged(self) -> None:
         """Without pending sessions the prompt stays at the anchored base (no hook).

@@ -163,11 +163,11 @@
                   salutation stays generic), the one-line welcome and the 3
                   static endurance starter chips (PO Q2/Q7 — domain-correct,
                   client-side strings, no personal data). Renders only when
-                  the thread is empty AND no pending-debrief banner is
-                  active — the banner owns the empty thread's attention.
+                  the thread is empty AND no quick-rate nudge is active — the
+                  bar owns the empty thread's attention.
                   Chips prefill the composer and focus it — never auto-send
                   (PO Q8). -->
-            <div class="empty-state" x-show="messages.length === 0 && pendingDebriefs.length === 0">
+            <div class="empty-state" x-show="messages.length === 0 && !quickRateNudge">
               <svg
                 class="monogram monogram--hero"
                 viewBox="0 0 32 32"
@@ -927,42 +927,108 @@
             <a class="signin-link" x-show="errorBannerSignin" href="/auth/login">Sign in</a>
           </p>
 
-          <!-- Pending-debrief banner (#189, MADR-0010): a passive, dismissible,
-               non-blocking reminder between the error banner and the composer —
-               same visual grammar, never overlays or disables anything. Populated
-               once at init from GET /api/debrief/pending (metadata only: session
-               title + key — never notes or RPE, nLPD). role="status" announces
-               the reminder once on populate (WCAG 4.1.3). LOG IT prefills the
-               composer (PO Q8 — never auto-send); × posts the dismissal to
-               POST /api/debrief/nudge/dismiss (#477) so the session never
-               resurfaces on a later load (the local filter keeps the banner
-               responsive; a failed write degrades to the passive posture). -->
-          <template x-for="item in pendingDebriefs" :key="item.plan_session_key">
-            <p class="pending-banner" role="status">
-              <span
-                class="pending-banner-text"
-                x-text="
-                  'Pending debrief: ' + item.session_title + ' (' + item.plan_session_key +
-                  ') not yet rated.'
-                "
-              ></span>
+          <!-- Quick-rate bar (#478, epic #474 S3): ONE compact row above the
+               composer — the memory anchor (relative date, concise title, key
+               planned-load metric) and four 1-click rating chips (Easy, On
+               target, Tough, Wrecked) plus Skipped. Populated once at init
+               from GET /api/debrief/pending (bounded payload: primary_nudge +
+               remaining_count — metadata only, nLPD). Every chip posts to the
+               dedicated fast endpoint POST /api/debrief/quick-rate (no LLM);
+               the response carries the next bounded payload so the bar
+               advances or disappears in one round trip. Skipped and × persist
+               the S2 dismissal flags; `+N older` clears the backlog through
+               dismiss-all (the bounded payload carries no list to expand).
+               The bar is role="status" (WCAG 4.1.3) and steps aside while the
+               composer is focused or after a message was sent (AC5). -->
+          <template x-if="quickRateNudge">
+            <div
+              class="quick-rate"
+              x-show="!composerFocused && !quickRateSuppressed"
+              role="status"
+            >
+              <span class="quick-rate-anchor">
+                <span
+                  class="quick-rate-date"
+                  x-text="relativeDayLabel(quickRateNudge.plan_session_key)"
+                ></span>
+                <span class="quick-rate-title" x-text="quickRateNudge.session_title"></span>
+                <span
+                  class="quick-rate-metric"
+                  x-show="quickRateNudge.planned_tss != null"
+                  x-text="quickRateNudge.planned_tss + ' TSS'"
+                ></span>
+              </span>
+              <div class="quick-rate-chips">
+                <template x-for="chip in quickRateChips" :key="chip.rating">
+                  <button
+                    class="quick-rate-chip"
+                    type="button"
+                    :class="'quick-rate-chip--' + chip.rating"
+                    :disabled="quickRating !== null"
+                    @click="quickRate(chip.rating)"
+                    x-text="chip.label"
+                  ></button>
+                </template>
+                <button
+                  class="quick-rate-chip quick-rate-chip--skip"
+                  type="button"
+                  :disabled="quickRating !== null"
+                  @click="skipQuickRate()"
+                >
+                  Skipped
+                </button>
+              </div>
               <button
-                class="button button--ghost pending-banner-log"
+                class="quick-rate-overflow"
                 type="button"
-                @click="prefillDebrief(item)"
+                x-show="quickRateRemaining > 0"
+                aria-label="Dismiss all pending debrief reminders (including this one)"
+                title="Dismiss all pending reminders, including this one"
+                @click="skipAllNudges()"
               >
-                Log it
+                <span x-text="'+' + quickRateRemaining + ' older'"></span>
+                <span aria-hidden="true">▾</span>
               </button>
               <button
-                class="pending-banner-dismiss"
+                class="quick-rate-dismiss"
                 type="button"
-                aria-label="Dismiss pending debrief reminder"
-                @click="dismissPendingDebrief(item.plan_session_key)"
+                aria-label="Dismiss quick-rate reminder"
+                @click="dismissPendingDebrief(quickRateNudge.plan_session_key)"
+              >
+                <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+              </button>
+            </div>
+          </template>
+
+          <!-- Anomaly affordance (#478 AC4): only a significant divergence
+               from the prescribed intensity offers this NON-BLOCKING option.
+               It prefills the composer and focuses it — never an automatic
+               chat turn; dismissing it costs nothing and persists nothing. -->
+          <template x-if="quickRateDiscuss">
+            <p class="quick-rate-discuss" role="status">
+              <span>That felt harder than the plan prescribed.</span>
+              <button
+                class="button button--ghost quick-rate-discuss-action"
+                type="button"
+                @click="discussWithCoach()"
+              >
+                Discuss with coach
+              </button>
+              <button
+                class="quick-rate-discuss-dismiss"
+                type="button"
+                aria-label="Dismiss discuss suggestion"
+                @click="dismissQuickRateDiscuss()"
               >
                 <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
               </button>
             </p>
           </template>
+
+          <!-- Quick-rate failure note (review #485): a failed save is
+               visible inline — never a silent no-op — while keeping the
+               passive posture (the global error banner stays untouched). -->
+          <p class="quick-rate-error" role="status" x-show="quickRateError" x-text="quickRateError"></p>
 
           <!-- Floating composer capsule (#207 AC 1.1/1.3/1.4/1.5): an
                 enclosed rounded card pinned as the panel footer. The dock
@@ -995,6 +1061,8 @@
               x-model="input"
               x-ref="composer"
               :disabled="streaming"
+              @focus="composerFocused = true"
+              @blur="composerFocused = false"
               @keydown="onComposerKeydown($event)"
             ></textarea>
             <div class="composer-dock">

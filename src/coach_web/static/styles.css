@@ -688,12 +688,19 @@ body {
    geometry (border-left, radius, paper background) with the accent edge.
    Never overlays or disables anything; one row per pending session. */
 
-.pending-banner {
+/* Quick-rate bar (#478, epic #474 S3): ONE compact row (~40px desktop) above
+   the composer — memory anchor + rating chips + overflow/dismiss. flex-wrap is
+   the only narrow-viewport degradation (no stacking media query); the single
+   action row wraps under the anchor on phones. Tokens only (ADR-006). */
+
+.quick-rate {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
+  min-height: 2.5rem;
   margin: var(--space-3) 0 0;
-  padding: var(--space-2) var(--space-3);
+  padding: var(--space-1) var(--space-3);
   border-left: 2px solid var(--accent);
   border-radius: var(--radius);
   background: var(--paper);
@@ -701,11 +708,83 @@ body {
   font-size: 0.85rem;
 }
 
-.pending-banner-text {
-  flex: 1;
+.quick-rate-anchor {
+  display: flex;
+  flex: 1 1 12rem;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
 }
 
-.pending-banner-dismiss {
+.quick-rate-date {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.quick-rate-title {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-rate-metric {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.quick-rate-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.quick-rate-chip {
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink);
+  border-radius: var(--radius);
+  padding: var(--space-1) var(--space-2);
+  font-size: 0.8rem;
+  line-height: 1.2;
+  cursor: pointer;
+}
+
+.quick-rate-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.quick-rate-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.quick-rate-chip:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.quick-rate-chip--skip {
+  color: var(--muted);
+}
+
+.quick-rate-overflow {
+  border: none;
+  background: none;
+  color: var(--accent);
+  font-size: 0.8rem;
+  padding: var(--space-1);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.quick-rate-overflow:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.quick-rate-dismiss {
   border: none;
   background: none;
   color: var(--muted);
@@ -717,8 +796,46 @@ body {
   justify-content: center;
 }
 
-.pending-banner-dismiss:hover {
+.quick-rate-dismiss:hover {
   color: var(--ink);
+}
+
+/* Anomaly affordance (#478 AC4): a NON-BLOCKING single-click discuss option
+   below the bar — never an overlay, never a modal, never an automatic turn. */
+
+.quick-rate-discuss {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin: var(--space-2) 0 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.quick-rate-discuss-dismiss {
+  border: none;
+  background: none;
+  color: var(--muted);
+  padding: var(--space-1) var(--space-2);
+  cursor: pointer;
+  border-radius: var(--radius);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.quick-rate-discuss-dismiss:hover {
+  color: var(--ink);
+}
+
+/* Inline failure note (#478 review): visible, value-free, non-blocking —
+   never the global error banner and never a silent no-op. */
+
+.quick-rate-error {
+  margin: var(--space-2) 0 0;
+  color: var(--error);
+  font-size: 0.8rem;
 }
 
 /* Session check-in card (issue 189): RPE stepper per the issue 165 a11y spec — two

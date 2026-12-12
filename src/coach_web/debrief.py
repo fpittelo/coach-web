@@ -25,7 +25,16 @@ with the ``request_rpe`` tool; the inline composer nudge renders from the same
 derivation through the BOUNDED selection policy of #476
 (:func:`select_debrief_nudge_payload`): at most one fresh, highest-priority
 nudge plus a remainder count — never an unbounded banner array, and never an
-LLM call.
+LLM call. Since #478 BOTH consumers share one freshness filter
+(:func:`filter_fresh_pending`), closing the S1-routed deferral: a stale
+session can no longer open the RPE flow from the coach prompt while the bar
+stays silent.
+
+Quick rate (#478, epic #474 S3): the compact bar's four chips save through
+:data:`QUICK_RATE_RPE` (the documented chip → RPE rubric) and the SAME
+encrypted repository call as the full check-in; the anomaly affordance is
+:func:`is_significant_divergence`, a pure rubric over the prescribed zone of
+the plan's day row — never an automatic chat turn.
 
 Dismissal (#477): the athlete's explicit "do not nudge this session again"
 decision persists in ``debrief_dismissal_flags`` — metadata only (athlete,
@@ -210,21 +219,34 @@ class PendingDebrief(BaseModel):
     Metadata only (MADR-0010 privacy posture): date, title and the PLANNED
     load of the draft slot — never telemetry, never another athlete's debrief
     content, never notes or RPE. The planned load (``planned_tss``) is C3
-    workout metadata consumed SERVER-SIDE only as the same-day priority
-    signal of the nudge ordering rubric (#476 AC3) — it is excluded from the
-    wire payload.
+    workout metadata: since #478 it rides the wire as the compact bar's key
+    metric (AC2 memory anchor) AND stays the server-side same-day priority
+    signal of the nudge ordering rubric (#476 AC3).
+
+    ``prescribed_zone`` is the planned-intensity signal the quick-rate anomaly
+    rubric reads (#478 AC4) — server-side only (excluded from the wire): the
+    bar never needs it, the endpoint resolves it from the draft row.
     """
 
     plan_session_key: str = Field(..., description="The session's ISO date (YYYY-MM-DD)")
     session_title: str = Field(..., description="Planned session title from the draft")
     planned_tss: float | None = Field(
         default=None,
-        exclude=True,
         description=(
             "Planned session load (TSS) from the draft's day row — the "
-            "server-side same-day priority signal of the nudge rubric; None "
-            "when the cell is not numeric. Excluded from the wire: the "
-            "bounded nudge payload stays metadata-minimal (#476 AC4)."
+            "compact bar's key metric (#478 AC2) and the server-side "
+            "same-day priority signal of the nudge rubric (#476 AC3); None "
+            "when the cell is not numeric."
+        ),
+    )
+    prescribed_zone: int | None = Field(
+        default=None,
+        exclude=True,
+        description=(
+            "Highest planned training zone (1-6) parsed from the day row's "
+            "Focus/Zones cell — the quick-rate anomaly rubric's prescribed "
+            "intensity (#478 AC4). None when the row carries no zone token "
+            "and no endurance keyword. Excluded from the wire."
         ),
     )
 
@@ -282,6 +304,75 @@ class DebriefNudgeDismissResponse(BaseModel):
         ...,
         ge=0,
         description="Newly persisted dismissal rows (idempotent repeats count 0).",
+    )
+
+
+QuickRate = Literal["easy", "on_target", "tough", "wrecked"]
+"""The quick-rate chip vocabulary (#478 AC2) — a closed enum, never free text."""
+
+
+class DebriefQuickRateRequest(BaseModel):
+    """Payload for ``POST /api/debrief/quick-rate`` (#478 AC3).
+
+    One chip click: the planned-session key plus the rated chip. The chip is
+    mapped SERVER-SIDE to the fixed RPE of :data:`QUICK_RATE_RPE` (the
+    documented rubric) and persisted through the SAME encrypted repository
+    call as the full check-in — the plaintext RPE never reaches the SQL
+    layer. There is no notes field: the quick path is deliberately one click.
+    """
+
+    plan_session_key: str = Field(
+        ...,
+        description="Planned-session key of the rated session (YYYY-MM-DD)",
+    )
+    rating: QuickRate = Field(
+        ...,
+        description="The clicked chip: easy, on_target, tough or wrecked",
+    )
+
+    @field_validator("plan_session_key")
+    @classmethod
+    def _validate_plan_session_key(cls, value: str) -> str:
+        """Validate the key as a real ISO calendar date (shared rule)."""
+        return validate_iso_date(value) or value
+
+
+class DebriefQuickRateResponse(BaseModel):
+    """Response payload for ``POST /api/debrief/quick-rate`` (#478 AC3/AC4).
+
+    Metadata only — no notes exist on this path. ``next_nudge`` is the
+    recomputed bounded payload (freshness TTL + budget 1), so the bar can
+    advance to the next eligible nudge — or disappear — in a single round
+    trip. ``discuss_with_coach`` is the server-computed anomaly verdict
+    (:func:`is_significant_divergence`): True only when the rating diverges
+    significantly from the prescribed intensity, so a normal rating can never
+    spawn a chat turn. ``week_adherence`` mirrors the full save path
+    (counts/percentages only, C3) and is ``None`` when the week has no
+    planned sessions or the best-effort upsert degraded.
+    """
+
+    status: Literal["saved"] = Field(..., description="Fixed confirmation status")
+    plan_session_key: str = Field(..., description="The rated session key")
+    rpe: int = Field(..., ge=1, le=10, description="The stored RPE (decrypted server-side)")
+    next_nudge: PendingDebriefResponse = Field(
+        ...,
+        description="The recomputed bounded nudge payload after this save.",
+    )
+    discuss_with_coach: bool = Field(
+        ...,
+        description=(
+            "True when the rating diverges significantly from the prescribed "
+            "intensity (#478 AC4) — the bar offers a non-blocking single-click "
+            "discuss affordance; never an automatic chat turn."
+        ),
+    )
+    week_adherence: WeekAdherenceMetric | None = Field(
+        default=None,
+        description=(
+            "The rated session's ISO-week plan adherence (#234) — counts and "
+            "percentage only (C3); None when the week has no planned sessions "
+            "or the best-effort upsert degraded."
+        ),
     )
 
 
@@ -475,6 +566,7 @@ async def save_debrief(
     athlete_id: int,
     payload: DebriefSaveRequest,
     cipher: Fernet,
+    preserve_notes: bool = False,
 ) -> DebriefRow:
     """Persist one debrief (upsert per athlete + session key) and commit.
 
@@ -483,6 +575,14 @@ async def save_debrief(
     contain it (AC1). A re-submission for the same athlete + session key
     updates the stored RPE and notes (idempotent retries; one debrief per
     session per athlete).
+
+    ``preserve_notes`` is the quick-rate call site's guard (#478 review): the
+    chip path carries NO notes field, so re-rating an already-checked-in
+    session (stale bar, second tab, direct call) must not NULL the athlete's
+    encrypted note. With ``preserve_notes=True`` an update keeps the existing
+    ``notes_encrypted`` ciphertext byte-identical whenever the payload
+    carries no notes; an explicit note still overwrites (the full check-in
+    contract is unchanged).
     """
     result = await session.execute(
         select(DebriefRow).where(
@@ -511,7 +611,8 @@ async def save_debrief(
         session.add(row)
     else:
         row.rpe = rpe_token
-        row.notes_encrypted = notes_ciphertext
+        if not (preserve_notes and payload.notes is None):
+            row.notes_encrypted = notes_ciphertext
         row.updated_at = now
     await session.commit()
     return row
@@ -528,6 +629,46 @@ def _parse_load_cell(cell: str) -> float | None:
         return float(cell.strip())
     except ValueError:
         return None
+
+
+_ENDURANCE_KEYWORDS = ("endurance", "easy", "recovery", "aerobic", "base")
+"""Prose focus words that prescribe an endurance (Z1/Z2) session (#478 AC4).
+
+The day row's Focus/Zones cell is free prose ("Endurance Z2", "Recovery ride").
+An explicit zone token always wins; when there is none, one of these words
+still expresses an easy prescription, so the anomaly rubric keeps working for
+plans that describe intensity in words. No keyword and no token ⇒ no
+prescription — the rubric then never invents a divergence.
+"""
+
+_ZONE_TOKEN_PATTERN = re.compile(r"\bz\s*([1-6])\b", re.IGNORECASE)
+"""Zone token (Z1–Z6) inside the day row's Focus/Zones cell."""
+
+ENDURANCE_ZONE_MAX = 2
+"""Highest zone still counted as endurance-prescribed (#478 AC4 rubric)."""
+
+
+def parse_prescribed_zone(focus_cell: str) -> int | None:
+    """Derive the prescribed zone number from a day row's Focus/Zones cell (#478).
+
+    The FINAL anomaly rubric, documented here as the single source of truth
+    (AC4):
+
+    1. Every explicit ``Z1``–``Z6`` token in the cell counts; the HIGHEST one
+       wins (a "Z2–Z4" block prescribes Z4 work).
+    2. Without a zone token, an endurance keyword (:data:`_ENDURANCE_KEYWORDS`
+       — "endurance", "easy", "recovery", …) maps to Z2: the prescription is
+       easy even when the planner wrote no zone numbers.
+    3. Neither signal ⇒ ``None`` (no prescription). The rubric never invents
+       one, so a bare "Skills session" can never raise a false alarm.
+    """
+    zones = [int(match.group(1)) for match in _ZONE_TOKEN_PATTERN.finditer(focus_cell)]
+    if zones:
+        return max(zones)
+    lowered = focus_cell.lower()
+    if any(keyword in lowered for keyword in _ENDURANCE_KEYWORDS):
+        return ENDURANCE_ZONE_MAX
+    return None
 
 
 def parse_plan_day_rows(content: str) -> list[PendingDebrief]:
@@ -559,6 +700,7 @@ def parse_plan_day_rows(content: str) -> list[PendingDebrief]:
                 plan_session_key=day_date,
                 session_title=match.group("title"),
                 planned_tss=_parse_load_cell(match.group("load")),
+                prescribed_zone=parse_prescribed_zone(match.group("focus")),
             )
         )
     return sessions
@@ -680,6 +822,28 @@ def _session_age_hours(plan_session_key: str, today: date) -> float:
     return (today - date.fromisoformat(plan_session_key)).days * 24.0
 
 
+def filter_fresh_pending(
+    pending: Sequence[PendingDebrief],
+    *,
+    today: date,
+    freshness_hours: float,
+) -> list[PendingDebrief]:
+    """Keep the candidates inside the freshness window (#476 AC2, #478).
+
+    A PURE function shared by BOTH consumers of the pending derivation since
+    #478 — the inline nudge selection and the coach-prompt digest. Sharing one
+    filter closes the S1-routed deferral: the digest used the unfiltered list,
+    so a months-old unrated session could still open the request_rpe flow
+    from the chat prompt while the inline bar (correctly) stayed silent. Input
+    order is preserved and the caller's sequence is never mutated.
+    """
+    return [
+        item
+        for item in pending
+        if _session_age_hours(item.plan_session_key, today) <= freshness_hours
+    ]
+
+
 def select_debrief_nudge_payload(
     pending: Sequence[PendingDebrief],
     *,
@@ -716,11 +880,7 @@ def select_debrief_nudge_payload(
        collapses into ``remaining_count`` — the payload never carries an
        unbounded banner array.
     """
-    eligible = [
-        item
-        for item in pending
-        if _session_age_hours(item.plan_session_key, today) <= freshness_hours
-    ]
+    eligible = filter_fresh_pending(pending, today=today, freshness_hours=freshness_hours)
     eligible.sort(
         key=lambda item: (
             item.plan_session_key,
@@ -734,6 +894,96 @@ def select_debrief_nudge_payload(
         primary_nudge=selected[0] if selected else None,
         remaining_count=len(eligible) - len(selected),
     )
+
+
+# ---------------------------------------------------------------------------
+# Quick-rate rubric (#478, epic #474 S3) — chip → RPE, anomaly verdict
+# ---------------------------------------------------------------------------
+
+QUICK_RATE_RPE: dict[str, int] = {
+    "easy": 2,
+    "on_target": 5,
+    "tough": 8,
+    "wrecked": 10,
+}
+"""The documented chip → RPE rubric (#478 AC2/AC3).
+
+The four chips are coarse buckets on the 1–10 RPE scale: Easy = 2 (very light
+— "I could talk the whole way"), On target = 5 (moderate — the prescribed
+effort), Tough = 8 (strong — voice breaking, sustainable only briefly),
+Wrecked = 10 (maximal — could not repeat it). The mapping is applied
+SERVER-SIDE and the value is persisted through the same encrypted write as
+the full check-in, so the numeric RPE never exists in plaintext at rest.
+"""
+
+ANOMALY_MIN_RPE = 8
+"""Lowest RPE that counts as a significant divergence (#478 AC4 rubric).
+
+Tough (8) and Wrecked (10) are the two chips above this floor — the exact
+example of the AC ("Zone 2 endurance rated Tough/Wrecked"). Easy (2) and
+On target (5) can never trip it.
+"""
+
+
+def is_significant_divergence(*, prescribed_zone: int | None, rpe: int) -> bool:
+    """Whether a quick rating diverges significantly from the prescription (#478 AC4).
+
+    The FINAL rubric (single source of truth; the constants above are its
+    parameters):
+
+    1. The prescribed intensity comes from the day row's Focus/Zones cell via
+       :func:`parse_prescribed_zone` (highest explicit zone token, endurance
+       keyword fallback to Z2).
+    2. **Endurance-prescribed** sessions (zone ≤ :data:`ENDURANCE_ZONE_MAX`,
+       i.e. Z1/Z2) rated at or above :data:`ANOMALY_MIN_RPE` (Tough/Wrecked)
+       are the anomaly class: an easy ride that felt that hard is a signal
+       worth discussing (fatigue, illness, life stress — a coaching question,
+       not an error).
+    3. **No prescription** (``None``) is never an anomaly: the rubric never
+       invents a baseline, so a bare "Skills session" stays silent.
+    4. **Hard prescriptions** (zone ≥ Z3) rated hard are EXPECTED — a
+       threshold/VO2 session rated Tough is not a divergence.
+
+    The verdict drives only a NON-BLOCKING single-click "discuss with coach"
+    affordance in the bar (#478 AC4): a normal rating never starts a chat turn.
+    """
+    if prescribed_zone is None:
+        return False
+    if prescribed_zone > ENDURANCE_ZONE_MAX:
+        return False
+    return rpe >= ANOMALY_MIN_RPE
+
+
+async def find_prescribed_zone(
+    session: AsyncSession,
+    *,
+    plan_session_key: str,
+) -> int | None:
+    """Resolve a session's prescribed zone from the approved drafts (#478 AC4).
+
+    The quick-rate endpoint needs the planned intensity for the anomaly
+    rubric; the bounded nudge payload deliberately carries no prescription,
+    and the rating may arrive for a session that is no longer pending (a
+    later correction), so the day rows of the approved drafts are scanned
+    directly. A session absent from every approved draft yields ``None`` —
+    the rubric's documented fail-safe.
+
+    The LATEST approved draft wins (``id`` descending, returning on the first
+    match): the pending derivation and the stream digest key candidates by
+    date with later rows overwriting earlier ones, so a mid-week re-approval
+    must not leave the bar showing the new title while the verdict still
+    reflects the superseded prescription (#478 review).
+    """
+    result = await session.execute(
+        select(PlanDraftRow)
+        .where(PlanDraftRow.status == "approved")
+        .order_by(PlanDraftRow.id.desc())
+    )
+    for row in result.scalars().all():
+        for item in parse_plan_day_rows(row.content):
+            if item.plan_session_key == plan_session_key:
+                return item.prescribed_zone
+    return None
 
 
 async def upsert_week_adherence(
