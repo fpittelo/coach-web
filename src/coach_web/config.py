@@ -255,7 +255,7 @@ def validate_mcp_auth_config(settings: Settings) -> None:
     access, so the deploy identity keeps its metadata-only ``viewer`` grants.
     The error names the setting only — never token material (C5).
     """
-    if settings.COACH_MCP_AUTH_REQUIRED and not settings.COACH_MCP_AUTH_TOKEN.get_secret_value():
+    if settings.COACH_MCP_AUTH_REQUIRED and not settings.COACH_MCP_AUTH_TOKEN:
         raise MCPAuthConfigError(
             "COACH_MCP_AUTH_REQUIRED=true requires a non-empty COACH_MCP_AUTH_TOKEN — "
             "without it the coach-mcp MCP channel serves unauthenticated (MADR-0034 F1 C3, #467)"
