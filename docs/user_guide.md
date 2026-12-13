@@ -87,7 +87,7 @@ The **Plans** tab shows your last 5 training weeks + the current week.
 
 ## 💬 Chat with Your Coach
 
-The **Chat** tab lets you talk to the Coach MCP server directly through a Streamlit chat interface.
+The **Chat** view lets you talk to the Coach MCP server through the Coach Web console.
 
 - Type a question (e.g., "What's my current FTP?")
 - The app calls the Coach MCP server over the MCP protocol
@@ -135,10 +135,8 @@ confirmation before replacing it, so your edits are never clobbered silently.
 
 ## 🔄 Refreshing Data
 
-All data is cached for 60 seconds (TTL). To force a refresh:
-
-1. Click **"Rerun"** in the Streamlit top-right menu, or
-2. Press **`R`** on your keyboard while focused on the app
+All data is cached for 60 seconds (TTL). To force a refresh, reload the page in your browser
+(F5 / ⌘R); otherwise data refreshes after the cache TTL expires.
 
 ---
 

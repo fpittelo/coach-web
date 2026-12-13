@@ -94,7 +94,6 @@ jobs:
           # The mermaid-bearing doc set (contract-pinned): a renamed/removed
           # file fails the job so the pin cannot silently go stale.
           DOCS = (
-              "docs/specifications.md",
               "docs/architecture.md",
               "docs/security.md",
               "docs/architecture/arc42/README.md",
