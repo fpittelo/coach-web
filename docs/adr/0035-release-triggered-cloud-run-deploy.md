@@ -1,6 +1,6 @@
 # MADR-0035: Release-Triggered Cloud Run Deploy — Publish Release + One Approval Click
 
-- **Status:** proposed
+- **Status:** accepted (2026-12-13 — PO sign-off @fpittelo; implementation #488 merged & shipped in v0.27.0, release-triggered deploy verified live)
 - **Date:** 2026-12-12
 - **Deciders:** @fpittelo (PO request 2026-12-12, after deploy run #28 failed on a hand-typed input and run #29 required manually-resolved digests), @architect (design, issue #488 grooming), @devops (implementation consensus 2026-12-12, folded into the regroomed issue)
 - **Related:** Sprint 42 marker #487 · issue #488 · MADR-0027 (Cloud Run operating model — single gated job) · MADR-0017 (trunk+tag) · MADR-0020 (release publishing) · MADR-0031 (public landing surface) · #411 (exact-digest deploy invariant)
