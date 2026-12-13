@@ -81,9 +81,11 @@ jobs:
           else
             VERSION="${ENV_TAG}-${GITHUB_SHA::7}"
           fi
-          echo "tag=${ENV_TAG}" >> "$GITHUB_OUTPUT"
-          echo "deploy_env=${DEPLOY_ENV}" >> "$GITHUB_OUTPUT"
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          {
+            echo "tag=${ENV_TAG}"
+            echo "deploy_env=${DEPLOY_ENV}"
+            echo "version=${VERSION}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Generate OCI image metadata
         id: meta

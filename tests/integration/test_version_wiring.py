@@ -96,7 +96,7 @@ class TestDeployWorkflowVersionDerivation:
         """The derivation lands in the env step's ``version`` output."""
         run = self._env_step(deploy)["run"]
 
-        assert 'echo "version=${VERSION}" >> "$GITHUB_OUTPUT"' in run
+        assert 'echo "version=${VERSION}"\n} >> "$GITHUB_OUTPUT"' in run
 
     def test_build_passes_the_version_build_arg(self, deploy: dict[str, Any]) -> None:
         """The image build receives COACH_WEB_VERSION from the env step."""
