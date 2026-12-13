@@ -31,9 +31,9 @@ class TestRouteProtection:
 
         assert response.status_code == 401
 
-    def test_api_approve_requires_session(self, auth_client: TestClient) -> None:
-        """POST /api/plan/approve without a session returns 401."""
-        response = auth_client.post("/api/plan/approve", json={})
+    def test_api_week_approve_requires_session(self, auth_client: TestClient) -> None:
+        """POST /api/week/approve without a session returns 401."""
+        response = auth_client.post("/api/week/approve", json={})
 
         assert response.status_code == 401
 
@@ -55,7 +55,7 @@ class TestRouteProtection:
         """A whitelisted session reaches FastAPI validation (422, not 401)."""
         auth_client.cookies.set("cw_session", _session_cookie())
 
-        response = auth_client.post("/api/plan/approve", json={})
+        response = auth_client.post("/api/week/approve", json={})
 
         assert response.status_code == 422
 
@@ -133,7 +133,7 @@ class TestPathNormalization:
 
     def test_traversal_from_auth_to_api_is_not_public(self) -> None:
         """Traversal via the auth prefix cannot reach protected paths."""
-        assert is_public_path("/auth/../api/plan/approve") is False
+        assert is_public_path("/auth/../api/week/approve") is False
 
     def test_trailing_slash_is_tolerated(self) -> None:
         """Trailing slashes do not change the public classification."""

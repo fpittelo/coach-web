@@ -1,8 +1,8 @@
-/* Coach Web — Alpine.js chat console and plan approval controller.
+/* Coach Web — Alpine.js chat console and weekly plan approval controller.
  *
  * Consumes the typed SSE stream exposed by POST /api/agent/stream through
  * fetch + ReadableStream (the native SSE browser API cannot POST) and posts
- * approved plans to POST /api/plan/approve. The transcript is SERVER-OWNED
+ * approved weekly plans to POST /api/week/approve. The transcript is SERVER-OWNED
  * since #349 (MADR-0025): the server persists every turn, rehydrates the
  * active thread on load (GET /api/conversation) and owns the memory window.
  * The legacy client-side ≤ 10-message history replay is retired on both
@@ -27,13 +27,6 @@
  * surface, bound to renderMarkdown() — the default-allowlist DOMPurify
  * sanitizer over marked-parsed markdown, re-sanitizing the accumulated raw
  * string on every render (#81).
- *
- * Inline plan card (#82): the proposed plan renders as a single
- * conversation card beneath the assistant message that proposed it —
- * planMessageIndex pins the card to the proposing message, and a new
- * proposal replaces the previous card (KIS: no stacked plan history). The
- * approve/reject POST contract is unchanged: {plan: <PlanProposal>} to
- * POST /api/plan/approve; reject dismisses the card and clears plan state.
  *
  * Weekly plan card (#168): the proposed 7-day microcycle renders as a
  * second single-active conversation card pinned via the weekPlan /
@@ -208,12 +201,6 @@ const PURGE_FAILED_MESSAGE = "Could not clear memory. Try again.";
 // pauses so scrolling up to re-read is never hijacked (AC1). Scrolling
 // back near the bottom re-arms following automatically (AC2).
 const STICK_THRESHOLD_PX = 60;
-
-// Step-profile geometry (#235 AC1): the plan card renders one SVG bar per
-// step with the bar height proportional to the step's target intensity,
-// normalized against the plan peak. A step without any power target
-// renders a neutral stub instead of inventing a value.
-const STEP_PROFILE_STUB_PCT = 15;
 
 // Week-card label vocabulary (#168): static client-side strings for the
 // per-day status chips (word + color, never color alone — #165) and the
@@ -461,12 +448,6 @@ function coachApp() {
     stickToBottom: true,
     thoughts: [],
     tools: [],
-    plan: null,
-    // Index of the assistant message that proposed the active plan (#82):
-    // pins the single inline card beneath the proposing message. -1 when no
-    // plan is active; a new proposal overwrites both slots (AC4: one card).
-    planMessageIndex: -1,
-    approval: { state: "idle", message: "" },
     // Weekly plan card (#168): the proposed 7-day microcycle renders as a
     // single conversation card pinned to the proposing message via the
     // weekPlan/weekMessageIndex pair (#82 replacement rule — a new
@@ -778,7 +759,6 @@ function coachApp() {
       const index = this.messages.length - 1;
       const bubble = this.messages[index];
       const pinnedCard =
-        this.planMessageIndex === index ||
         this.weekMessageIndex === index ||
         this.periodizationMessageIndex === index ||
         this.rpeMessageIndex === index ||
@@ -1395,9 +1375,6 @@ function coachApp() {
       this.errorBannerSignin = false;
       this.thoughts = [];
       this.tools = [];
-      this.plan = null;
-      this.planMessageIndex = -1;
-      this.approval = { state: "idle", message: "" };
       // The weekly card follows the same replacement posture (#82): a new
       // stream clears the previous card; the agent's week_plan event (if
       // any) re-pins a fresh one.
@@ -1652,30 +1629,6 @@ function coachApp() {
           }
         },
 
-        plan_proposal: (event) => {
-          if (!this.streaming || epoch !== this.streamEpoch) {
-            return; // stale event from an ended or superseded stream
-          }
-          const data = parsePayload(event);
-          this.plan = data.plan || data;
-          // Pin the card to the message that proposed it (#82) and follow
-          // the log if armed, so the card is visible when it appears.
-          this.planMessageIndex = index;
-          this.scrollToBottom();
-        },
-
-        plan: (event) => {
-          if (!this.streaming || epoch !== this.streamEpoch) {
-            return; // stale event from an ended or superseded stream
-          }
-          const data = parsePayload(event);
-          this.plan = data.plan || data;
-          // Same pinning as plan_proposal (#82): one active card, beneath
-          // the message that proposed it.
-          this.planMessageIndex = index;
-          this.scrollToBottom();
-        },
-
         week_plan: (event) => {
           if (!this.streaming || epoch !== this.streamEpoch) {
             return; // stale event from an ended or superseded stream
@@ -1900,9 +1853,6 @@ function coachApp() {
       this.messages = [];
       this.thoughts = [];
       this.tools = [];
-      this.plan = null;
-      this.planMessageIndex = -1;
-      this.approval = { state: "idle", message: "" };
       this.weekPlan = null;
       this.weekMessageIndex = -1;
       this.weekApproval = { state: "idle", message: "" };
@@ -2112,47 +2062,6 @@ function coachApp() {
         event.preventDefault();
         first.focus();
       }
-    },
-
-    approvePlan() {
-      if (!this.plan || this.approval.state === "submitting") {
-        return;
-      }
-      this.approval = { state: "submitting", message: "Scheduling plan…" };
-
-      fetch("/api/plan/approve", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ plan: this.plan }),
-      })
-        .then(async (response) => {
-          const body = await response.json().catch(() => ({}));
-          if (!response.ok) {
-            throw new Error(body.detail || "Approval failed");
-          }
-          if (body.status === "approved") {
-            this.approval = {
-              state: "approved",
-              message: "Plan approved and scheduled.",
-            };
-          } else {
-            this.approval = {
-              state: "error",
-              message: "Plan approval failed. Review the server logs.",
-            };
-          }
-        })
-        .catch((error) => {
-          this.approval = { state: "error", message: error.message };
-        });
-    },
-
-    rejectPlan() {
-      // Dismiss the card and clear plan state (#82 AC2): the pin goes with
-      // it so no stale index survives an approved/rejected proposal.
-      this.plan = null;
-      this.planMessageIndex = -1;
-      this.approval = { state: "idle", message: "" };
     },
 
     // ------------------------------------------------------------------
@@ -2684,104 +2593,6 @@ function coachApp() {
       });
     },
 
-    stepProfileRows(plan) {
-      // Step-profile geometry (#235 AC1): one row per step — the bar
-      // height percent (0–100) proportional to the step's target
-      // intensity, plus the target/cadence label texts for the
-      // x-text labels beside each bar. Pure function of the delivered
-      // payload — no new I/O (AC2).
-      //
-      // Intensity prefers % of FTP (the bounded 0–250 domain; a step
-      // carrying both watts and % maps by its %) and falls back to raw
-      // watts. Each bar is normalized against the plan's peak intensity;
-      // a step without any power target renders a neutral
-      // STEP_PROFILE_STUB_PCT stub instead of inventing a value.
-      if (!plan || !plan.steps) {
-        return [];
-      }
-      const values = plan.steps.map((step) =>
-        step.target_power_pct != null
-          ? step.target_power_pct
-          : step.target_power_watts != null
-            ? step.target_power_watts
-            : null
-      );
-      const peak = values.reduce(
-        (max, value) => (value != null && value > max ? value : max),
-        0
-      );
-      return plan.steps.map((step, stepIndex) => {
-        const value = values[stepIndex];
-        const height =
-          value == null || peak === 0
-            ? STEP_PROFILE_STUB_PCT
-            : Math.max(Math.round((value / peak) * 100), 1);
-        return {
-          height: height,
-          target: this.stepTargetText(step),
-          cadence: step.cadence_rpm ? step.cadence_rpm + " rpm" : "",
-        };
-      });
-    },
-
-    stepTargetText(step) {
-      // Target label vocabulary (#235): watts preferred, with the % of FTP
-      // alongside when the step carries both.
-      if (step.target_power_watts != null) {
-        return step.target_power_pct != null
-          ? step.target_power_watts + " W (" + step.target_power_pct + "%)"
-          : step.target_power_watts + " W";
-      }
-      if (step.target_power_pct != null) {
-        return step.target_power_pct + "%";
-      }
-      return "";
-    },
-
-    stepProfileLabel(plan) {
-      // Accessible name for the step-profile image (#235 AC3): a SUMMARY —
-      // step count, total duration and the peak target rendered with the
-      // same stepTargetText() vocabulary as the visible bar labels — never
-      // a per-step repeat, because the interval table below the profile
-      // remains the accessible per-step alternative (AC3).
-      if (!plan || !plan.steps || plan.steps.length === 0) {
-        return "";
-      }
-      let total = 0;
-      let peakValue = 0;
-      let peakText = "";
-      plan.steps.forEach((step) => {
-        total += step.duration_minutes;
-        const value =
-          step.target_power_pct != null
-            ? step.target_power_pct
-            : step.target_power_watts != null
-              ? step.target_power_watts
-              : null;
-        if (value != null && value > peakValue) {
-          peakValue = value;
-          peakText = " · peak " + this.stepTargetText(step);
-        }
-      });
-      return (
-        "Step profile: " +
-        plan.steps.length +
-        " steps, " +
-        total +
-        " min" +
-        peakText
-      );
-    },
-
-    get planDuration() {
-      if (!this.plan || !this.plan.steps) {
-        return 0;
-      }
-      return this.plan.steps.reduce(
-        (total, step) => total + step.duration_minutes,
-        0
-      );
-    },
   };
 }
 

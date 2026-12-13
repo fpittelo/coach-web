@@ -2,7 +2,7 @@
 
 import re
 from datetime import date as date_type
-from typing import Any, Literal
+from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -233,43 +233,3 @@ class PlanProposal(BaseModel):
     @classmethod
     def _validate_date(cls, value: str | None) -> str | None:
         return validate_iso_date(value)
-
-
-class PlanApprovalRequest(BaseModel):
-    """Payload submitted by the UI when the athlete approves a plan proposal."""
-
-    plan: PlanProposal = Field(..., description="The plan proposal to approve")
-
-
-class ApprovalStepResult(BaseModel):
-    """Outcome of a single side effect performed during plan approval."""
-
-    step: Literal["intervals_event"] = Field(
-        ...,
-        description="Side effect identifier",
-    )
-    success: bool = Field(..., description="Whether the side effect succeeded")
-    detail: dict[str, Any] = Field(
-        default_factory=dict,
-        description="Parsed upstream tool response",
-    )
-    error: str | None = Field(
-        default=None,
-        description="Failure reason when the side effect did not succeed",
-    )
-
-
-class PlanApprovalResponse(BaseModel):
-    """Aggregated outcome of a plan approval request."""
-
-    status: Literal["approved", "partial", "failed"] = Field(
-        ...,
-        description="Overall approval status (``partial`` is reserved, never emitted)",
-    )
-    plan_title: str = Field(..., description="Approved plan title")
-    week_id: str = Field(..., description="ISO week identifier (YYYY-WNN)")
-    date: str = Field(..., description="Scheduled workout date (YYYY-MM-DD)")
-    steps: list[ApprovalStepResult] = Field(
-        default_factory=list,
-        description="Per-step side-effect outcomes",
-    )

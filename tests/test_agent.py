@@ -31,7 +31,6 @@ from coach_web.agent import (
     ENVIRONMENT_DIRECTIVES,
     ORIENTATION_MAX_CHARS,
     PROPOSE_PERIODIZATION_TOOL,
-    PROPOSE_PLAN_TOOL,
     PROPOSE_WEEK_PLAN_TOOL,
     REASSERT_CLAUSE,
     REQUEST_RPE_TOOL,
@@ -50,7 +49,6 @@ from coach_web.agent import (
     create_agent,
     filter_model_tools,
     periodization_tool_schema,
-    plan_tool_schema,
     rpe_request_tool_schema,
     sanitize_untrusted_text,
     week_plan_tool_schema,
@@ -267,32 +265,6 @@ def _plan_payload(**overrides: Any) -> dict[str, Any]:
     }
     payload.update(overrides)
     return payload
-
-
-def _plan_call_streamer(
-    arguments: dict[str, Any],
-    *,
-    call_id: str = "plan_1",
-) -> FakeStreamer:
-    """Build a streamer emitting a single propose_plan call, then a closing turn."""
-    return FakeStreamer(
-        [
-            [
-                _chunk(
-                    tool_calls=[
-                        _tool_call_delta(
-                            0,
-                            call_id=call_id,
-                            name=PROPOSE_PLAN_TOOL,
-                            arguments=json.dumps(arguments),
-                        )
-                    ],
-                    finish_reason="tool_calls",
-                )
-            ],
-            [_chunk(content="Noted."), _chunk(finish_reason="stop")],
-        ]
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -662,208 +634,6 @@ class TestCoachAgentLoop:
         assert streamer.closed is True
 
 
-class TestCoachAgentPlanProposal:
-    """Structured plan proposal emission."""
-
-    async def test_propose_plan_emits_validated_plan_events(self) -> None:
-        """A propose_plan tool call emits plan and plan_proposal events."""
-        plan = _plan_payload()
-        streamer = FakeStreamer(
-            [
-                [
-                    _chunk(
-                        tool_calls=[
-                            _tool_call_delta(
-                                0,
-                                call_id="plan_1",
-                                name=PROPOSE_PLAN_TOOL,
-                                arguments=json.dumps(plan),
-                            )
-                        ],
-                        finish_reason="tool_calls",
-                    )
-                ],
-                [_chunk(content="Here is your plan."), _chunk(finish_reason="stop")],
-            ]
-        )
-        agent = CoachAgent(streamer, FakeHub())
-
-        events = await _collect(agent, "Plan my week")
-
-        plan_event = next(e for e in events if e.type == "plan")
-        proposal_event = next(e for e in events if e.type == "plan_proposal")
-        assert plan_event.data["plan"]["title"] == "Threshold Builder"
-        assert proposal_event.data["plan"]["week_id"] == "2026-W38"
-        result = next(e for e in events if e.type == "tool_result")
-        assert "plan_proposal_emitted" in result.data["result"]
-
-    async def test_invalid_plan_is_reported_without_plan_event(self) -> None:
-        """An invalid proposal is rejected: field detail for the model, generic UI message."""
-        streamer = _plan_call_streamer(
-            _plan_payload(week_id="nope"),
-            call_id="plan_bad",
-        )
-        agent = CoachAgent(streamer, FakeHub())
-
-        events = await _collect(agent, "Plan my week")
-
-        assert all(e.type != "plan" for e in events)
-        error = next(e for e in events if e.type == "error")
-        assert error.data["message"] == (
-            "Invalid plan proposal — the coach will retry with corrected arguments."
-        )
-        result = next(e for e in events if e.type == "tool_result")
-        assert "Invalid plan proposal" in result.data["result"]
-        assert "week_id" in result.data["result"]
-        assert "nope" not in result.data["result"]
-
-    async def test_params_wrapped_plan_arguments_are_unwrapped(self) -> None:
-        """A payload nested under a single ``params`` key is unwrapped before validation."""
-        streamer = _plan_call_streamer({"params": _plan_payload()}, call_id="plan_params")
-        agent = CoachAgent(streamer, FakeHub())
-
-        events = await _collect(agent, "Plan my week")
-
-        plan_event = next(e for e in events if e.type == "plan")
-        proposal_event = next(e for e in events if e.type == "plan_proposal")
-        assert plan_event.data["plan"]["title"] == "Threshold Builder"
-        assert proposal_event.data["plan"]["week_id"] == "2026-W38"
-        result = next(e for e in events if e.type == "tool_result")
-        assert "plan_proposal_emitted" in result.data["result"]
-
-    async def test_params_wrapped_invalid_plan_hides_rejected_values(self) -> None:
-        """Field-level detail reaches the model while rejected values stay out of the result."""
-        streamer = _plan_call_streamer(
-            {"params": _plan_payload(week_id="nope")},
-            call_id="plan_bad_params",
-        )
-        agent = CoachAgent(streamer, FakeHub())
-
-        events = await _collect(agent, "Plan my week")
-
-        assert all(e.type != "plan" for e in events)
-        result = next(e for e in events if e.type == "tool_result")
-        assert "Invalid plan proposal" in result.data["result"]
-        assert "week_id" in result.data["result"]
-        assert "nope" not in result.data["result"]
-
-    async def test_invalid_plan_error_event_is_generic(self) -> None:
-        """The UI-facing error event carries a generic message without payload details."""
-        streamer = _plan_call_streamer(_plan_payload(week_id="nope"), call_id="plan_bad")
-        agent = CoachAgent(streamer, FakeHub())
-
-        events = await _collect(agent, "Plan my week")
-
-        error = next(e for e in events if e.type == "error")
-        assert error.data["message"] == (
-            "Invalid plan proposal — the coach will retry with corrected arguments."
-        )
-        assert "nope" not in error.data["message"]
-        assert "week_id" not in error.data["message"]
-
-    async def test_invalid_plan_is_logged_server_side_with_input(
-        self,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """The full validation error (including rejected input) is logged server-side only."""
-        streamer = _plan_call_streamer(_plan_payload(week_id="nope"), call_id="plan_bad")
-        agent = CoachAgent(streamer, FakeHub())
-
-        with caplog.at_level(logging.WARNING, logger="coach_web.agent"):
-            await _collect(agent, "Plan my week")
-
-        assert any("nope" in record.getMessage() for record in caplog.records)
-
-    async def test_semantic_invalid_week_id_value_never_reaches_browser_surfaces(
-        self,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """A regex-valid but semantically invalid week_id must not leak via msg/ctx.
-
-        ``2026-W99`` passes the ISO week *pattern* but fails the semantic check,
-        whose ValueError message embeds the rejected value. The value must stay
-        out of the browser-facing tool result and UI error event (nLPD), while
-        the model still learns which field is wrong and the server-side log
-        keeps the full detail.
-        """
-        streamer = _plan_call_streamer(
-            _plan_payload(week_id="2026-W99"),
-            call_id="plan_bad_semantic_week",
-        )
-        agent = CoachAgent(streamer, FakeHub())
-
-        with caplog.at_level(logging.WARNING, logger="coach_web.agent"):
-            events = await _collect(agent, "Plan my week")
-
-        result = next(e for e in events if e.type == "tool_result")
-        error = next(e for e in events if e.type == "error")
-        assert "2026-W99" not in result.data["result"]
-        assert "2026-W99" not in error.data["message"]
-        # The model still learns WHICH field is wrong so it can self-correct.
-        assert "week_id" in result.data["result"]
-        # The full error (with the rejected value) stays server-side only.
-        assert any("2026-W99" in record.getMessage() for record in caplog.records)
-
-    async def test_semantic_invalid_date_value_never_reaches_browser_surfaces(
-        self,
-        caplog: pytest.LogCaptureFixture,
-    ) -> None:
-        """A regex-valid but semantically invalid date must not leak via msg/ctx.
-
-        ``2026-02-30`` passes the ISO date *pattern* but is not a calendar
-        date; the ValueError message embeds the rejected value, which must not
-        reach any browser-facing surface (nLPD).
-        """
-        streamer = _plan_call_streamer(
-            _plan_payload(date="2026-02-30"),
-            call_id="plan_bad_semantic_date",
-        )
-        agent = CoachAgent(streamer, FakeHub())
-
-        with caplog.at_level(logging.WARNING, logger="coach_web.agent"):
-            events = await _collect(agent, "Plan my week")
-
-        result = next(e for e in events if e.type == "tool_result")
-        error = next(e for e in events if e.type == "error")
-        assert "2026-02-30" not in result.data["result"]
-        assert "2026-02-30" not in error.data["message"]
-        # The model still learns WHICH field is wrong so it can self-correct.
-        assert "date" in result.data["result"]
-        # The full error (with the rejected value) stays server-side only.
-        assert any("2026-02-30" in record.getMessage() for record in caplog.records)
-
-    async def test_plan_tool_schema_instructs_top_level_arguments(self) -> None:
-        """The tool description tells the model to pass plan fields as top-level arguments."""
-        schema = plan_tool_schema()
-
-        description = schema["function"]["description"]
-        assert "top-level" in description
-        assert "params" in description
-
-    async def test_propose_plan_schema_is_advertised_to_the_model(self) -> None:
-        """The propose_plan tool schema is merged into the advertised tools.
-
-        Superseded for #168: the weekly-plan tool schema is advertised
-        alongside it (the coach can propose both single workouts and full
-        weeks). Superseded for #182: the periodization tool joins them (the
-        coach can also propose the season phase plan).
-        """
-        streamer = FakeStreamer([[_chunk(content="ok"), _chunk(finish_reason="stop")]])
-        hub = FakeHub(tools=[_hub_schema("intervals_get_wellness")])
-        agent = CoachAgent(streamer, hub)
-
-        await _collect(agent, "hi")
-
-        names = [tool["function"]["name"] for tool in streamer.requests[0]["tools"]]
-        assert names == [
-            "coach-mcp__intervals_get_wellness",
-            PROPOSE_PLAN_TOOL,
-            PROPOSE_WEEK_PLAN_TOOL,
-            PROPOSE_PERIODIZATION_TOOL,
-            REQUEST_RPE_TOOL,
-        ]
-
-
 # ---------------------------------------------------------------------------
 # Model toolset least-privilege filter (#248 B1, ADR-0010 / #87-C7)
 # ---------------------------------------------------------------------------
@@ -1018,12 +788,12 @@ class TestModelToolsetFilter:
             {f"coach-mcp__{name}" for name in FROZEN_COACH_MCP_READ_TOOLS}
             | {f"coach-mcp__{name}" for name in COACH_MCP_EVENT_WRITE_TOOLS}
             | {
-                PROPOSE_PLAN_TOOL,
                 PROPOSE_WEEK_PLAN_TOOL,
                 PROPOSE_PERIODIZATION_TOOL,
                 REQUEST_RPE_TOOL,
             }
         )
+        assert "propose_plan" not in names
 
 
 # ---------------------------------------------------------------------------
@@ -2454,16 +2224,29 @@ class TestDispatchAllowListEnforcement:
         result = next(e for e in events if e.type == "tool_result")
         assert "not available" in result.data["result"]
 
+    async def test_retired_propose_plan_call_is_refused(self) -> None:
+        """#468: the retired single-workout synthetic tool no longer dispatches."""
+        streamer = _tool_streamer([("propose_plan", _plan_payload())])
+        hub = FakeHub()
+        agent = CoachAgent(streamer, hub)
+
+        events = await _collect(agent, "Plan a session")
+
+        assert hub.calls == []
+        result = next(e for e in events if e.type == "tool_result")
+        assert "not available" in result.data["result"]
+        assert all(e.type != "plan_proposal" for e in events)
+
     async def test_proposal_tools_are_unaffected(self) -> None:
-        """The synthetic proposal tools never touch the dispatch guard."""
-        streamer = _plan_call_streamer(_plan_payload(), call_id="plan_guard")
+        """The surviving synthetic proposal tools never touch the dispatch guard."""
+        streamer = _week_call_streamer(_week_payload(), call_id="week_guard")
         hub = FakeHub()
         agent = CoachAgent(streamer, hub)
 
         events = await _collect(agent, "Plan my week")
 
-        plan_event = next(e for e in events if e.type == "plan")
-        assert plan_event.data["plan"]["title"] == "Threshold Builder"
+        week_event = next(e for e in events if e.type == "week_plan")
+        assert week_event.data["draft"]["week_id"] == "2026-W41"
         assert hub.calls == []
 
     async def test_refusal_logs_a_warning_naming_the_tool_only(
@@ -2951,7 +2734,7 @@ class TestDirectCalendarPromptContract:
 
     def test_propose_plan_is_removed_from_the_prompt(self) -> None:
         """The conflicting single-workout prescription sentence is gone."""
-        assert PROPOSE_PLAN_TOOL not in DEFAULT_SYSTEM_PROMPT
+        assert "propose_plan" not in DEFAULT_SYSTEM_PROMPT
 
     def test_the_three_event_tools_are_named(self) -> None:
         """Direct calendar create/update/delete is prescribed."""
@@ -3424,16 +3207,16 @@ class TestQuickReplySuggestions:
         assert done.type == "done"
         assert done.data["suggestions"] == list(DEBRIEF_SUGGESTIONS)
 
-    async def test_plan_proposal_turn_suppresses_suggestions_despite_plain_prose(
+    async def test_week_plan_turn_suppresses_suggestions_despite_plain_prose(
         self,
     ) -> None:
         """C-4: a suppressing card mid-turn wins over plain-prose completion."""
-        streamer = _plan_call_streamer(_plan_payload())
+        streamer = _week_call_streamer(_week_payload())
         agent = CoachAgent(streamer, FakeHub())
 
-        events = await _collect(agent, "Plan a session")
+        events = await _collect(agent, "Plan a week")
 
-        assert any(e.type == "plan_proposal" for e in events)
+        assert any(e.type == "week_plan" for e in events)
         done = events[-1]
         assert done.type == "done"
         assert "suggestions" not in done.data
@@ -3441,10 +3224,10 @@ class TestQuickReplySuggestions:
     async def test_suppression_is_monotonic_across_iterations(self) -> None:
         """C-4: the card lands in iteration 1, the prose completes in
         iteration 2 — the tracker spans both and still suppresses."""
-        streamer = _plan_call_streamer(_plan_payload())
+        streamer = _week_call_streamer(_week_payload())
         agent = CoachAgent(streamer, FakeHub())
 
-        events = await _collect(agent, "Plan a session")
+        events = await _collect(agent, "Plan a week")
 
         statuses = [e for e in events if e.type == "status"]
         assert len(statuses) >= 2, "the turn must span multiple iterations"
