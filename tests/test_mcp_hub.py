@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from mcp.types import CallToolResult, TextContent, Tool
-from pydantic import BaseModel, ConfigDict, create_model
+from pydantic import BaseModel, ConfigDict, SecretStr, create_model
 
 import coach_web.mcp_hub as mcp_hub_module
 from coach_web.config import Settings
@@ -112,7 +112,8 @@ class TestConstruction:
             hub = MCPClientHub.from_settings(settings)
 
         assert hub.coach_url == settings.COACH_MCP_URL
-        client_cls.assert_called_once_with(settings.COACH_MCP_URL)
+        client_cls.assert_called_once()
+        assert client_cls.call_args.args == (settings.COACH_MCP_URL,)
 
     def test_module_exposes_no_github_server(self) -> None:
         """#442: a single-server hub — the github-mcp constant is gone."""
@@ -807,3 +808,39 @@ class TestLocalSchemaGate:
         flat: dict[str, Any] = {"athlete_id": "0"}
         await hub.execute_tool(f"{COACH_SERVER}__intervals_get_event", flat)
         assert flat == {"athlete_id": "0"}
+
+
+class TestMCPAuthTokenWiring:
+    """The hub threads the shared bearer token into its single client (#467 AC1)."""
+
+    def test_from_settings_unwraps_the_secret_at_client_construction(self) -> None:
+        """from_settings passes the RAW token value to MCPClient (C5 boundary)."""
+        settings = Settings(COACH_MCP_AUTH_TOKEN=SecretStr("unit-test-token"))  # noqa: S106
+
+        with patch("coach_web.mcp_hub.MCPClient") as client_cls:
+            hub = MCPClientHub.from_settings(settings)
+
+        assert hub.coach_url == settings.COACH_MCP_URL
+        client_cls.assert_called_once_with(
+            settings.COACH_MCP_URL,
+            auth_token="unit-test-token",  # noqa: S106
+        )
+
+    def test_from_settings_passes_none_when_the_token_is_empty(self) -> None:
+        """An empty dev-lane token becomes ``None`` — the client omits the header."""
+        settings = Settings(COACH_MCP_AUTH_TOKEN=SecretStr(""))
+
+        with patch("coach_web.mcp_hub.MCPClient") as client_cls:
+            MCPClientHub.from_settings(settings)
+
+        client_cls.assert_called_once_with(settings.COACH_MCP_URL, auth_token=None)
+
+    def test_init_threads_the_token_into_the_client(self) -> None:
+        """The explicit constructor accepts a token for direct wiring."""
+        with patch("coach_web.mcp_hub.MCPClient") as client_cls:
+            MCPClientHub("http://coach/mcp", auth_token="unit-test-token")  # noqa: S106
+
+        client_cls.assert_called_once_with(
+            "http://coach/mcp",
+            auth_token="unit-test-token",  # noqa: S106
+        )

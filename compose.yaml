@@ -34,6 +34,11 @@ services:
       APP_HOST: 0.0.0.0
       APP_PORT: "8000"
       COACH_MCP_URL: http://coach-mcp:8000/sse
+      # Shared bearer token for the internal MCP channel (MADR-0034 F1, #467).
+      # ONE per-lane interpolation variable feeds BOTH services — the same name,
+      # so a watermark/mismatch between them is impossible by construction
+      # (security condition C4). Token unwrapped only at client construction (C5).
+      COACH_MCP_AUTH_TOKEN: '${COACH_MCP_AUTH_TOKEN:-}'
       CORS_ORIGINS: '${CORS_ORIGINS:-["http://localhost:8000"]}'
       LOG_LEVEL: '${LOG_LEVEL:-INFO}'
       CACHE_TTL_SECONDS: '${CACHE_TTL_SECONDS:-60}'
@@ -98,6 +103,8 @@ services:
       MCP_TRANSPORT: sse
       MCP_HOST: 0.0.0.0
       MCP_PORT: "8000"
+      # Same per-lane variable as coach-web (C4 symmetric wiring, #467).
+      COACH_MCP_AUTH_TOKEN: '${COACH_MCP_AUTH_TOKEN:-}'
       INTERVALS_API_KEY: '${INTERVALS_API_KEY:-}'
       INTERVALS_ATHLETE_ID: '${INTERVALS_ATHLETE_ID:-0}'
       INTERVALS_BASE_URL: '${INTERVALS_BASE_URL:-https://intervals.icu/api/v1}'
@@ -118,7 +125,32 @@ services:
     tmpfs:
       - /tmp:noexec,nosuid,size=64m
     healthcheck:
-      test: ["CMD", "python", "-c", "import sys, urllib.request; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/sse', timeout=5).status == 200 else 1)"]
+      # Bearer-aware readiness (MADR-0034 F1 C2, #467). The probe reads the token
+      # from the container environment — never from argv, never printed — and pins
+      # BOTH paths: the authenticated GET /sse must answer 200 AND the same probe
+      # without credentials must answer 401. A token mismatch between the two
+      # containers (or a regression that drops the middleware) therefore turns the
+      # lane unhealthy instead of silently serving unauthenticated. With an empty
+      # token (dev lane) the unauthenticated 200 is the expected dev mode.
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import os, sys, urllib.error, urllib.request
+          url = "http://localhost:8000/sse"
+          token = os.environ.get("COACH_MCP_AUTH_TOKEN", "")
+          def status(headers):
+              request = urllib.request.Request(url, headers=headers)
+              try:
+                  with urllib.request.urlopen(request, timeout=5) as response:
+                      return response.status
+              except urllib.error.HTTPError as error:
+                  return error.code
+              except Exception:
+                  return 0
+          authorized = status({"Authorization": "Bearer " + token} if token else {})
+          sys.exit(0 if authorized == 200 and (not token or status({}) == 401) else 1)
       interval: 15s
       timeout: 10s
       retries: 5

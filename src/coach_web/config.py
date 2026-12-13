@@ -22,6 +22,30 @@ class Settings(BaseSettings):
     COACH_MCP_URL: str = "http://coach-mcp:8000/sse"
     """Coach MCP server endpoint (Docker service discovery on coach-net)."""
 
+    COACH_MCP_AUTH_TOKEN: SecretStr = SecretStr("")
+    """Shared bearer token authenticating the internal coach-web → coach-mcp channel.
+
+    MADR-0034 F1 (#467): the sidecar's MCP endpoint serves the three direct
+    calendar writes, so it must not stay reachable by any pod-local process.
+    ONE token is used by both containers (Compose per-lane interpolation,
+    Cloud Run single Secret Manager object → same ``secretKeyRef``). Loaded as
+    :class:`pydantic.SecretStr` per security condition C5 — unwrapped only at
+    ``MCPClient`` construction, never logged, persisted or sent to the browser.
+    Empty means the documented unauthenticated dev mode; qa/local-prod/Cloud
+    Run prod require a non-empty, high-entropy, lane-distinct value (C3).
+    """
+
+    COACH_MCP_AUTH_REQUIRED: bool = False
+    """Fail closed at boot when ``COACH_MCP_AUTH_TOKEN`` is empty (MADR-0034 F1 C3).
+
+    Pinned ``true`` on the Cloud Run prod lane, where the deployer deliberately
+    holds metadata-only ``roles/secretmanager.viewer`` and therefore cannot
+    inspect the secret payload: an enabled-but-empty version becomes a boot
+    failure (no startup probe ever passes) instead of a silently
+    unauthenticated sidecar. The local qa/prod lanes enforce the same property
+    in ``scripts/e2e-preflight.sh`` (no cloud secret involved).
+    """
+
     OPENROUTER_API_KEY: str = ""
     """OpenRouter API key (env var only; never logged or persisted)."""
 
@@ -215,6 +239,27 @@ class Settings(BaseSettings):
     def service_name(self) -> str:
         """Canonical service identifier reported by the healthcheck."""
         return "coach-web"
+
+
+class MCPAuthConfigError(RuntimeError):
+    """``COACH_MCP_AUTH_REQUIRED=true`` but the shared MCP token is empty (fail closed)."""
+
+
+def validate_mcp_auth_config(settings: Settings) -> None:
+    """Fail closed when the MCP channel is declared authenticated but carries no token.
+
+    MADR-0034 F1 condition C3 (#467): a production lane must never roll out an
+    enabled-but-empty ``COACH_MCP_AUTH_TOKEN`` — the sidecar treats an empty
+    value as unauthenticated dev mode, which is exactly the pre-F1 exposure.
+    Checking the token the app already holds needs no Secret Manager payload
+    access, so the deploy identity keeps its metadata-only ``viewer`` grants.
+    The error names the setting only — never token material (C5).
+    """
+    if settings.COACH_MCP_AUTH_REQUIRED and not settings.COACH_MCP_AUTH_TOKEN:
+        raise MCPAuthConfigError(
+            "COACH_MCP_AUTH_REQUIRED=true requires a non-empty COACH_MCP_AUTH_TOKEN — "
+            "without it the coach-mcp MCP channel serves unauthenticated (MADR-0034 F1 C3, #467)"
+        )
 
 
 @lru_cache(maxsize=1)

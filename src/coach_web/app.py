@@ -60,7 +60,7 @@ from coach_web.briefing import (
     MorningBriefingCard,
     derive_morning_briefing,
 )
-from coach_web.config import Settings, get_settings
+from coach_web.config import Settings, get_settings, validate_mcp_auth_config
 from coach_web.conversation import (
     ConversationThreadRow,
     archive_thread,
@@ -725,6 +725,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Fail closed: refuse to boot with auth enabled but incomplete credentials.
     if resolved.AUTH_ENABLED:
         validate_auth_config(resolved)
+
+    # Fail closed: an MCP channel declared authenticated must carry its token
+    # (MADR-0034 F1 C3, #467). Checked here — before the startup probe can ever
+    # pass — so an enabled-but-empty Cloud Run secret payload kills the revision
+    # instead of silently serving the sidecar unauthenticated.
+    validate_mcp_auth_config(resolved)
 
     application = CoachWebApp(
         title="Coach Web",

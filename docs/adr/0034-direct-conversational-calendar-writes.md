@@ -18,8 +18,9 @@ without an intermediate approval card.
 The change is deliberately narrow and proportionate to the `n=1` single-tenant posture (Cloud Run
 IAP + in-app Google OIDC whitelist). It exposes exactly **three** single-event writes
 (`intervals_create_event`, `intervals_update_event`, `intervals_delete_event`), adds no endpoint, no
-secret, no ingress, no persistence and no UI surface. Every other upstream write stays invisible and
-is refused pre-hub. Direct writes are not a new authorization model: the authenticated chat request
+secret, no ingress, no persistence and no UI surface (the one shared internal bearer token arrived
+later with F1/#467 — see the R6 post-state). Every other upstream write stays invisible and is
+refused pre-hub. Direct writes are not a new authorization model: the authenticated chat request
 itself is the authorization for a single-event mutation, and human approval remains the boundary for
 everything else (the 7 other `coach-mcp` writes, batch/activity/wellness writes, and
 `POST /api/plan/approve`).
@@ -135,21 +136,36 @@ calendar field is overwritten and the Intervals.icu-side compiled ERG workout is
 that unreachable; residual = C4 over-constrains prose-only edits on structured events (remedy: resend
 both fields, or an empty-string `workout_doc`).
 
-**R5 — Repudiation attribution is by construction, not by identity (accepted).**
-`coach_mcp/audit.py::_resolve_caller` returns the constant `"anonymous"`; the sidecar bearer-token
-auth layer is not wired, so the audit entry records tool / athlete id / arguments / outcome /
-correlation id but **not** the session identity. Attribution rests on (a) the single whitelisted
-identity, (b) the server-owned encrypted transcript (MADR-0025 C2), (c) Intervals.icu's own event
-history. **A MADR-0034 claim that the audit log attributes the mutation to the owner would be
-inaccurate** (C6/C7). Follow-up F1 also closes this.
+**R5 — Repudiation attribution is by construction, not by identity (accepted; STILL OPEN after F1).**
+`coach_mcp/audit.py::_resolve_caller` returns the constant `"anonymous"`; the audit entry records
+tool / athlete id / arguments / outcome / correlation id but **not** the session identity.
+Attribution rests on (a) the single whitelisted identity, (b) the server-owned encrypted transcript
+(MADR-0025 C2), (c) Intervals.icu's own event history. **A MADR-0034 claim that the audit log
+attributes the mutation to the owner would be inaccurate** (C6/C7).
 
-**R6 — The `coach-mcp` MCP endpoint is unauthenticated inside the Cloud Run instance (pre-existing;
-accepted + routed).** `COACH_MCP_AUTH_TOKEN` appears **nowhere** in this repository;
-`coach_mcp/config.py` defaults it to `""` ⇒ `BearerTokenMiddleware` is not applied ⇒ the endpoint
-that now serves `intervals_delete_event` is reachable by any process in the instance's shared network
-namespace (e.g. the `github-mcp` sidecar holding `GITHUB_TOKEN`), **bypassing the `coach-web`
-allow-list entirely**. Pre-existing (the same endpoint already serves `intervals_create_event` for
-`POST /api/plan/approve`); #466 raises its value, does not create it. → **F1**.
+**Post-state (F1 delivered, #467, MADR-0034 condition C1):** wiring the shared
+`COACH_MCP_AUTH_TOKEN` **does not close R5**. A shared bearer proves *credential possession* by the
+calling process, not owner/session identity — the sidecar still records `caller="anonymous"`.
+Closing R5 requires a separate caller-identity mapping that puts a non-`anonymous`, owner/session
+attributed principal into the audit entry (and a dedicated epic that also defines the mapping's
+trust boundary). The shared token must never be described as owner identity.
+
+**R6 — The `coach-mcp` MCP endpoint was unauthenticated inside the Cloud Run instance (CLOSED by
+F1, #467).** Pre-F1, `COACH_MCP_AUTH_TOKEN` appeared **nowhere** in this repository;
+`coach_mcp/config.py` defaults it to `""` ⇒ `BearerTokenMiddleware` was not applied ⇒ the endpoint
+that serves `intervals_delete_event` was reachable by any process in the instance's shared network
+namespace, **bypassing the `coach-web` allow-list entirely**. Pre-existing (the same endpoint already
+serves `intervals_create_event` for `POST /api/plan/approve`); #466 raised its value, did not create
+it.
+
+**Post-state (F1 delivered, #467):** one shared `COACH_MCP_AUTH_TOKEN` Secret Manager object is
+bound to **both** containers (same `secretKeyRef`; 6 unique objects / 7 per-container bindings),
+Compose lanes interpolate ONE per-lane variable into both services, `coach-web` sends
+`Authorization: Bearer …` on both transports (`mcp_client.py`), and the sidecar's constant-time
+`BearerTokenMiddleware` rejects everything else with `401`. A process without the token can no
+longer reach the MCP endpoint. What this proves is *credential possession* (Spoofing / Tampering /
+Elevation of Privilege closed for unauthenticated pod-local access); it does **not** provide caller
+identity — see R5, which stays open.
 
 **R7 — Post-mutation drift against the SQLite plan state and the legacy GitHub plan Markdown
 (accepted).** A direct write updates neither `plan_drafts` (`approved_week_row` →
@@ -168,17 +184,22 @@ the system-level claim must be corrected (C6(b)). → **F2**.
 
 ## Out of Scope
 
-- **F1 (routed to #467):** wire a bearer token for the `coach-mcp` MCP endpoint in the deploy lane
-  (new Secret Manager secret, `COACH_MCP_AUTH_TOKEN` on the sidecar, client `Authorization`, D4 guard
-  6 → 7 secrets). Closes R5 and R6.
+- **F1 (DELIVERED in #467):** bearer token on the internal `coach-web` → `coach-mcp` MCP channel —
+  one Secret Manager object referenced by both Cloud Run containers (6 unique objects / 7
+  per-container bindings), one Compose per-lane interpolation variable into both services,
+  `SecretStr` at the Pydantic boundary, an auth-aware sidecar healthcheck, a fail-closed
+  `COACH_MCP_AUTH_REQUIRED` boot guard for an enabled-but-empty Cloud Run payload, and the D4
+  exact-equality drift guard. **Closes R6 only.** R5 (audit attribution) remains open pending a
+  separate caller-identity mapping.
 - **F2 (routed to `fpittelo/coach#127`):** sidecar audit argument minimization (field names/hashes
   instead of workout values). Closes R8.
 - **#468:** `POST /api/plan/approve` / `plan_approval.py` reconciliation; its pre-existing
   prefixed-output defect and the `plan_drafts` reconciliation stay untouched.
 - **#469:** `propose_week_plan` / `build_batch_event_draft` weekly and legacy approval-flow changes.
 - Zero changes to `src/coach_web/static/*`, FastAPI routes, DB/Alembic migrations,
-  `plan_approval.py`, `WeeklyPlanDraft`, `coach-mcp` container env / D4 secret wiring (exactly
-  **6** secrets unchanged), or companion repositories.
+  `plan_approval.py`, `WeeklyPlanDraft`, or companion repositories. `coach-mcp` container env and
+  the D4 secret wiring were out of scope for #466 and were changed **only** by F1/#467 (5 → 6
+  unique Secret Manager objects, 4 + 1 → 5 + 2 per-container bindings).
 
 ## Consequences
 
@@ -188,11 +209,13 @@ the system-level claim must be corrected (C6(b)). → **F2**.
   arc42 documents now state the two-tier audit reality accurately.
 - **Negative / accepted:** R1–R8 above; in particular, indirect prompt injection within the owner's
   own data plane is not eliminated, the sidecar audit still carries redacted workout prose until F2,
-  and the audit trail is not identity-attributed until F1.
+  and the audit trail remains **not identity-attributed** (R5) even after F1 — F1 closes R6 only.
 - **Verification:** `tests/test_mcp_hub.py` (C5 real Pydantic/FastMCP schemas, external/cyclic/deep
   refs, immutability), `tests/test_agent.py` (C1–C4, C6, prompt contract),
-  `tests/test_microcycle.py` (digest precedence note), plus the zero-warning pre-flight and the five
-  GitHub Actions PR checks.
+  `tests/test_microcycle.py` (digest precedence note), `tests/test_mcp_client.py` +
+  `tests/test_config.py` + `tests/integration/test_coach_mcp_auth_probe.py` (F1 bearer wiring, C5
+  masking, C2 401/200 probe paths), plus the zero-warning pre-flight and the GitHub Actions PR
+  checks.
 
 ## Links
 

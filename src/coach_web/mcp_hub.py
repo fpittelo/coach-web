@@ -50,19 +50,35 @@ class MCPHubError(Exception):
 class MCPClientHub:
     """Manage the single coach-mcp MCP session."""
 
-    def __init__(self, coach_url: str, *, call_timeout: float = 30.0) -> None:
-        """Create the hub and its coach-mcp client."""
+    def __init__(
+        self,
+        coach_url: str,
+        *,
+        call_timeout: float = 30.0,
+        auth_token: str | None = None,
+    ) -> None:
+        """Create the hub and its coach-mcp client (bearer-guarded when configured)."""
         self.coach_url = coach_url
         self.call_timeout = call_timeout
-        self._client = MCPClient(coach_url)
+        self._client = MCPClient(coach_url, auth_token=auth_token)
         self._connected: set[str] = set()
         self._tools: dict[str, Tool] = {}
         self._raw_to_namespaced: dict[str, str] = {}
 
     @classmethod
     def from_settings(cls, settings: Settings) -> "MCPClientHub":
-        """Build a hub from application settings."""
-        return cls(settings.COACH_MCP_URL)
+        """Build a hub from application settings.
+
+        C5 (#467): this is the single place the ``SecretStr`` token is unwrapped
+        — immediately before handing the raw value to the transport boundary.
+        An empty value becomes ``None`` so the client omits the header entirely
+        (documented dev mode) rather than sending ``Authorization: Bearer ``
+        (which h11 would happily forward).
+        """
+        return cls(
+            settings.COACH_MCP_URL,
+            auth_token=settings.COACH_MCP_AUTH_TOKEN.get_secret_value() or None,
+        )
 
     @property
     def connected_servers(self) -> set[str]:
