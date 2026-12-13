@@ -137,6 +137,21 @@ if ! python3 "${PROJECT_DIR}/scripts/preflight_env_permissions_check.py" "${LANE
 fi
 log "Lane env file permissions OK (mode 600)."
 
+# The internal coach-web → coach-mcp MCP channel carries ONE shared bearer token
+# (MADR-0034 F1, #467). qa/local-prod (and Cloud Run prod) require a non-empty,
+# high-entropy, lane-distinct value (condition C3); the dev lane may stay empty.
+# The checker reads the files itself: the token never enters argv, the terminal
+# or a log line (condition C5).
+log "Asserting the coach-mcp channel bearer token (lane ${LANE})..."
+if ! python3 "${PROJECT_DIR}/scripts/preflight_auth_token_check.py" \
+    "${LANE}" "${ENV_FILE}" "${LANE_ENV_FILES[@]}"; then
+    error "The coach-mcp channel bearer token is missing or too weak for lane '${LANE}'."
+    error "Generate a DISTINCT per-lane value (openssl rand -hex 32) and set COACH_MCP_AUTH_TOKEN."
+    error "Fix: openssl rand -hex 32  # then COACH_MCP_AUTH_TOKEN=<value> in ${ENV_FILE}"
+    exit 1
+fi
+log "Coach-mcp channel bearer token OK (lane ${LANE})."
+
 log "Linting the ${LANE} lane compose configuration..."
 dc config --quiet
 log "Compose configuration is valid."

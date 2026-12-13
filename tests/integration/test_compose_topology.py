@@ -8,6 +8,7 @@ CI as well as local development.
 
 import copy
 import datetime
+import fnmatch
 import json
 import os
 import re
@@ -2270,3 +2271,226 @@ sys.stdout.write(code + "\\n")
         result = self._run_step(tmp_path, self.PROBE_STEP, payloads)
         assert result.returncode != 0, f"{drift} was NOT rejected: {result.stdout}"
         assert "::error::" in result.stdout
+
+
+COACH_MCP_AUTH_TOKEN_INTERPOLATION = "${COACH_MCP_AUTH_TOKEN:-}"  # noqa: S105 - variable NAME
+D4_STEP_NAME = "Assert deployed identity and secret wiring (D4 drift guard, Amendment 0002)"
+
+
+class TestCoachMcpBearerAuthWiring:
+    """MADR-0034 F1 / #467 AC2: symmetric, auth-aware internal MCP channel."""
+
+    def test_both_services_receive_the_same_interpolation_variable(
+        self, base_compose: dict[str, Any]
+    ) -> None:
+        """One per-lane variable feeds BOTH containers (C4 symmetric wiring)."""
+        services = base_compose["services"]
+        assert (
+            services["coach-web"]["environment"]["COACH_MCP_AUTH_TOKEN"]
+            == COACH_MCP_AUTH_TOKEN_INTERPOLATION
+        )
+        assert (
+            services["coach-mcp"]["environment"]["COACH_MCP_AUTH_TOKEN"]
+            == COACH_MCP_AUTH_TOKEN_INTERPOLATION
+        )
+
+    def test_base_file_declares_exactly_one_per_lane_variable(self) -> None:
+        """No divergent per-container names — one token, one interpolation source."""
+        raw = (PROJECT_ROOT / BASE_COMPOSE).read_text(encoding="utf-8")
+        assert raw.count("${COACH_MCP_AUTH_TOKEN") == 2
+        assert "COACH_WEB_MCP_AUTH_TOKEN" not in raw
+        assert "COACH_MCP_SERVER_AUTH_TOKEN" not in raw
+
+    def test_sidecar_healthcheck_is_auth_aware(self, base_compose: dict[str, Any]) -> None:
+        """The probe reads the token from its environment and pins 200 + 401 (C2)."""
+        health = base_compose["services"]["coach-mcp"]["healthcheck"]
+        test = health["test"]
+        assert test[:2] == ["CMD", "python"]
+        script = test[-1]
+        assert "COACH_MCP_AUTH_TOKEN" in script
+        assert script.count("COACH_MCP_AUTH_TOKEN") == 1
+        assert "os.environ" in script
+        assert "Authorization" in script
+        assert "401" in script
+        assert "200" in script
+
+    def test_coach_web_healthcheck_stays_unauthenticated(
+        self, base_compose: dict[str, Any]
+    ) -> None:
+        """coach-web's own /health probe is unchanged (no token on that surface)."""
+        script = base_compose["services"]["coach-web"]["healthcheck"]["test"][-1]
+        assert "COACH_MCP_AUTH_TOKEN" not in script
+        assert "localhost:8000/health" in script
+
+    @pytest.mark.parametrize("lane", ["dev", "qa", "prod"])
+    def test_lane_template_documents_the_channel_token(self, lane: str) -> None:
+        """Every lane template carries the placeholder-only token line (C5)."""
+        text = (PROJECT_ROOT / f".env.{lane}.example").read_text(encoding="utf-8")
+        assert "COACH_MCP_AUTH_TOKEN=" in text
+
+    def test_dev_template_may_leave_the_token_empty(self) -> None:
+        """Dev alone may stay empty (unauthenticated dev mode, C3)."""
+        text = (PROJECT_ROOT / ".env.dev.example").read_text(encoding="utf-8")
+        assert re.search(r"^COACH_MCP_AUTH_TOKEN=$", text, flags=re.MULTILINE)
+
+    @pytest.mark.parametrize("lane", ["qa", "prod"])
+    def test_prod_like_templates_carry_a_placeholder_only(self, lane: str) -> None:
+        """qa/prod templates carry a generator placeholder, never a real value (C5)."""
+        text = (PROJECT_ROOT / f".env.{lane}.example").read_text(encoding="utf-8")
+        assert "COACH_MCP_AUTH_TOKEN=generate_with_openssl_rand_hex_32" in text
+
+    def test_preflight_asserts_the_channel_token_strength(self) -> None:
+        """The lane pre-flight rejects empty/placeholder tokens on qa/prod (C3)."""
+        script = (PROJECT_ROOT / "scripts" / "e2e-preflight.sh").read_text(encoding="utf-8")
+        assert "preflight_auth_token_check.py" in script
+
+
+class TestBuildContextSecretContainment:
+    """#467 AC5: the Docker build context never carries a real env file."""
+
+    @pytest.mark.parametrize(
+        "name",
+        [".env", ".env.local", ".env.dev", ".env.qa", ".env.prod"],
+    )
+    def test_dockerignore_excludes_every_real_env_file(self, name: str) -> None:
+        """Every real ``.env*`` lane file is excluded from the build context."""
+        patterns = [
+            line.strip()
+            for line in (PROJECT_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        assert any(fnmatch.fnmatch(name, pattern) for pattern in patterns), name
+
+
+GCLOUD_DEPLOYED_SPEC_SHIM = '''#!/usr/bin/env python3
+"""Test shim for gcloud: replays the deployed Cloud Run service spec (D4 gate)."""
+import os
+import sys
+
+args = sys.argv[1:]
+if args[:3] == ["run", "services", "describe"]:
+    with open(os.environ["SHIM_DEPLOYED_SPEC"], encoding="utf-8") as handle:
+        sys.stdout.write(handle.read())
+    sys.exit(0)
+sys.stderr.write("unexpected gcloud invocation: " + " ".join(args))
+sys.exit(2)
+'''
+
+
+class TestD4SecretWiringGuard:
+    """#467 AC3/C4: the deployed secret map is EXACTLY 7 bindings / 6 objects."""
+
+    RUNTIME_SA = "coach-web-runtime@coach-web-509209.iam.gserviceaccount.com"
+
+    @staticmethod
+    def _secret(name: str, *, bound_name: str | None = None) -> dict[str, Any]:
+        """Build one deployed ``secretKeyRef`` env entry."""
+        return {
+            "name": name,
+            "valueFrom": {"secretKeyRef": {"name": bound_name or name, "key": "latest"}},
+        }
+
+    def _deployed_spec(self) -> dict[str, Any]:
+        """The rendered post-state: coach-web 5 bindings, coach-mcp 2 bindings."""
+        return {
+            "serviceAccountName": self.RUNTIME_SA,
+            "containers": [
+                {
+                    "name": "coach-web",
+                    "env": [
+                        {"name": "COACH_MCP_AUTH_REQUIRED", "value": "true"},
+                        self._secret("OPENROUTER_API_KEY"),
+                        self._secret("GOOGLE_OIDC_CLIENT_SECRET"),
+                        self._secret("AUTH_SESSION_SECRET"),
+                        self._secret("DATA_ENCRYPTION_KEY"),
+                        self._secret("COACH_MCP_AUTH_TOKEN"),
+                    ],
+                },
+                {
+                    "name": "coach-mcp",
+                    "env": [
+                        {"name": "MCP_TRANSPORT", "value": "sse"},
+                        self._secret("INTERVALS_API_KEY"),
+                        self._secret("COACH_MCP_AUTH_TOKEN"),
+                    ],
+                },
+            ],
+        }
+
+    def _run_d4(self, tmp_path: Path, spec: dict[str, Any]) -> subprocess.CompletedProcess[str]:
+        """Execute the shipped D4 step against a replayed deployed spec."""
+        workflow = load_yaml(CLOUD_RUN_WORKFLOW)
+        step = next(
+            (
+                entry
+                for entry in workflow["jobs"]["deploy"]["steps"]
+                if entry.get("name") == D4_STEP_NAME
+            ),
+            None,
+        )
+        assert step is not None, f"missing workflow step: {D4_STEP_NAME}"
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        shim = bin_dir / "gcloud"
+        shim.write_text(GCLOUD_DEPLOYED_SPEC_SHIM, encoding="utf-8")
+        shim.chmod(0o755)
+        payload = tmp_path / "deployed_spec.json"
+        payload.write_text(json.dumps({"spec": {"template": {"spec": spec}}}), encoding="utf-8")
+        env = dict(os.environ)
+        for name, value in workflow["env"].items():
+            env.setdefault(name, str(value))
+        env["PATH"] = f"{bin_dir}{os.pathsep}{env['PATH']}"
+        env["SHIM_DEPLOYED_SPEC"] = str(payload)
+        script = tmp_path / "d4.sh"
+        script.write_text(str(step["run"]), encoding="utf-8")
+        return subprocess.run(
+            ["/bin/bash", str(script)],
+            env=env,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    def test_rendered_post_state_passes(self, tmp_path: Path) -> None:
+        """7 bindings over 6 unique objects, same secretKeyRef on both containers."""
+        result = self._run_d4(tmp_path, self._deployed_spec())
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "D4 verified" in result.stdout
+
+    @staticmethod
+    def _sidecar_container(spec: dict[str, Any]) -> dict[str, Any]:
+        """Return the coach-mcp container of the baseline spec."""
+        for container in spec["containers"]:
+            if container["name"] == "coach-mcp":
+                return dict(container)
+        raise AssertionError("coach-mcp container missing from the baseline spec")
+
+    D4_DRIFTS: dict[str, Any] = {
+        "authTokenMissingOnSidecar": lambda spec: TestD4SecretWiringGuard._sidecar_container(spec)[
+            "env"
+        ].remove(TestD4SecretWiringGuard._secret("COACH_MCP_AUTH_TOKEN")),
+        "authTokenBoundToAnotherObject": lambda spec: TestD4SecretWiringGuard._sidecar_container(
+            spec
+        )["env"].__setitem__(
+            -1,
+            TestD4SecretWiringGuard._secret(
+                "COACH_MCP_AUTH_TOKEN", bound_name="COACH_MCP_AUTH_TOKEN_ROGUE"
+            ),
+        ),
+        "extraSecretBinding": lambda spec: spec["containers"][0]["env"].append(
+            TestD4SecretWiringGuard._secret("EXTRA_SECRET")
+        ),
+        "authRequiredFlagDropped": lambda spec: spec["containers"][0]["env"][0].update(
+            {"value": "false"}
+        ),
+    }
+
+    @pytest.mark.parametrize("drift", D4_DRIFTS, ids=list(D4_DRIFTS))
+    def test_drifts_are_rejected(self, tmp_path: Path, drift: str) -> None:
+        """Every wiring drift class fails the D4 gate (no silent asymmetry)."""
+        spec = self._deployed_spec()
+        self.D4_DRIFTS[drift](spec)
+        result = self._run_d4(tmp_path, spec)
+        assert result.returncode != 0, f"{drift} was NOT rejected: {result.stdout}"
+        assert "::error::D4 violation" in result.stdout

@@ -13,5 +13,6 @@ htmlcov
 .pytest_cache
 .mypy_cache
 .ruff_cache
-.env
-.env.local
+# Every env file — real lane files (.env.dev/.env.qa/.env.prod, chmod 600) and
+# the tracked templates — stays out of the build context (MADR-0034 F1 C5, #467).
+.env*
