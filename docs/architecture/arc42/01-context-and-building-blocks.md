@@ -46,6 +46,7 @@ Core capabilities delivered by the system:
 | **Zero-Warning Quality & Security Gate** | `home-governance` §5 Rule 4 & §8 | Every PR passes `ruff`, `black`, `isort`, `mypy --strict`, `pytest -W error --cov-fail-under=80`, `gitleaks`, `pip-audit --strict`, `trivy` (both `coach-web` and `coach-web-landing` images), and `Compose Lane Validation`. |
 | **Zero Frontend Build / Zero External CDN** | Pre-MADR ADR-006 (`03` §5) | UI ships vendored Alpine.js, `marked`, `DOMPurify`, self-hosted Inter WOFF2, and hand-written CSS under strict `Content-Security-Policy` (`'self'`, zero third-party asset hosts). |
 | **Single-Athlete (`n=1`) KIS / YAGNI Scope** | `home-governance` §9 (`kis-yagni`) | Single-writer Cloud Run ceiling (`maxScale=1`), SQLite WAL on local POSIX/tmpfs rather than managed RDBMS or vector RAG infrastructure, no multi-tenant account subsystem. |
+| **Board-as-SSOT** | `home-governance` §6, `github-scrum-board` §1 (MADR-0013) | GitHub Issues and the active sprint marker are the single source of truth for scope, status and DoD; milestones are historical records only and no shadow backlog is maintained. |
 
 ---
 

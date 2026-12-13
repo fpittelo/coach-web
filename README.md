@@ -78,7 +78,6 @@ flowchart LR
 |:---|:---|
 | [User Guide](docs/user_guide.md) | @fpittelo — how to use the cockpit |
 | [Admin Guide](docs/admin_guide.md) | @devops — deployment, Docker lanes, environment |
-| [Specifications](docs/specifications.md) | @architect — technical specs & data flow |
 | [Architecture (arc42)](docs/architecture/arc42/01-context-and-building-blocks.md) | @architect — context, building blocks, ADRs |
 | [Security](docs/security.md) | @cyber-security — threat model & controls |
 | [Accessibility](docs/accessibility.md) | UI accessibility conformance |
