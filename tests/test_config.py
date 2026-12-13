@@ -6,7 +6,12 @@ import pytest
 from pydantic import SecretStr
 
 from coach_web.agent import OpenRouterClient, create_agent
-from coach_web.config import Settings, get_settings
+from coach_web.config import (
+    MCPAuthConfigError,
+    Settings,
+    get_settings,
+    validate_mcp_auth_config,
+)
 
 
 class TestSettings:
@@ -177,3 +182,81 @@ class TestDataEncryptionKey:
         assert "unit-test-fernet-key-value" not in str(settings)
         assert "unit-test-fernet-key-value" not in repr(settings)
         assert "**********" in repr(settings.DATA_ENCRYPTION_KEY)
+
+
+class TestMCPAuthTokenSettings:
+    """Shared coach-mcp bearer token (MADR-0034 F1, #467 AC1/C5)."""
+
+    def test_defaults_to_empty_secret(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Absent env var → empty SecretStr (dev lane, unauthenticated mode)."""
+        monkeypatch.delenv("COACH_MCP_AUTH_TOKEN", raising=False)
+        monkeypatch.delenv("COACH_MCP_AUTH_REQUIRED", raising=False)
+        get_settings.cache_clear()
+
+        settings = get_settings()
+
+        assert isinstance(settings.COACH_MCP_AUTH_TOKEN, SecretStr)
+        assert settings.COACH_MCP_AUTH_TOKEN.get_secret_value() == ""
+        assert settings.COACH_MCP_AUTH_REQUIRED is False
+
+    def test_env_value_is_loaded_as_secret(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """The token is a SecretStr and its value is masked by str()/repr() (C5)."""
+        monkeypatch.setenv("COACH_MCP_AUTH_TOKEN", "unit-test-bearer-token")
+        get_settings.cache_clear()
+
+        settings = get_settings()
+
+        assert isinstance(settings.COACH_MCP_AUTH_TOKEN, SecretStr)
+        assert settings.COACH_MCP_AUTH_TOKEN.get_secret_value() == "unit-test-bearer-token"
+        assert "unit-test-bearer-token" not in str(settings)
+        assert "unit-test-bearer-token" not in repr(settings)
+        assert "**********" in repr(settings.COACH_MCP_AUTH_TOKEN)
+
+    def test_env_value_with_trailing_newline_is_trimmed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Secret Manager injects a trailing newline; h11 rejects it in a header (#393)."""
+        monkeypatch.setenv("COACH_MCP_AUTH_TOKEN", "unit-test-bearer-token\n")
+        get_settings.cache_clear()
+
+        assert get_settings().COACH_MCP_AUTH_TOKEN.get_secret_value() == "unit-test-bearer-token"
+
+    def test_required_flag_is_env_configurable(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """COACH_MCP_AUTH_REQUIRED is the fail-closed switch on the Cloud Run lane (C3)."""
+        monkeypatch.setenv("COACH_MCP_AUTH_REQUIRED", "true")
+        get_settings.cache_clear()
+
+        assert get_settings().COACH_MCP_AUTH_REQUIRED is True
+
+
+class TestValidateMCPAuthConfig:
+    """Fail-closed boot guard for an enabled-but-empty MCP token (C3, #467 AC4)."""
+
+    def test_required_with_empty_token_raises(self) -> None:
+        """COACH_MCP_AUTH_REQUIRED=true + empty token refuses to boot."""
+        with pytest.raises(MCPAuthConfigError, match="COACH_MCP_AUTH_TOKEN"):
+            validate_mcp_auth_config(Settings(COACH_MCP_AUTH_REQUIRED=True))
+
+    def test_required_with_token_passes(self) -> None:
+        """A required lane with a configured token boots."""
+        validate_mcp_auth_config(
+            Settings(
+                COACH_MCP_AUTH_REQUIRED=True,
+                COACH_MCP_AUTH_TOKEN=SecretStr("unit-test-token"),
+            )
+        )
+
+    def test_not_required_with_empty_token_passes(self) -> None:
+        """The dev lane may run unauthenticated (documented dev mode)."""
+        validate_mcp_auth_config(Settings())
+
+    def test_error_message_never_echoes_the_token(self) -> None:
+        """The failure names the setting only — never secret material (C5)."""
+        with pytest.raises(MCPAuthConfigError) as excinfo:
+            validate_mcp_auth_config(
+                Settings(COACH_MCP_AUTH_REQUIRED=True, COACH_MCP_AUTH_TOKEN=SecretStr(""))
+            )
+
+        message = str(excinfo.value)
+        assert "MADR-0034" in message
+        assert "unit-test" not in message

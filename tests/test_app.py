@@ -22,7 +22,7 @@ from coach_web.agent_settings import save_agent_settings
 from coach_web.app import CSP_POLICY, STATIC_DIR, create_app, resolve_version
 from coach_web.auth.middleware import SESSION_COOKIE
 from coach_web.auth.tokens import create_session_token
-from coach_web.config import Settings
+from coach_web.config import MCPAuthConfigError, Settings
 from coach_web.debrief import DEFAULT_ATHLETE_ID
 from coach_web.objectives import ObjectiveProfile, save_objective_profile
 
@@ -67,6 +67,16 @@ class TestCreateApp:
         app = create_app()
 
         assert isinstance(app, FastAPI)
+
+    def test_fails_closed_when_mcp_auth_is_required_without_a_token(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#467 C3: an enabled-but-empty MCP token refuses to boot (Cloud Run)."""
+        monkeypatch.delenv("COACH_MCP_AUTH_TOKEN", raising=False)
+        monkeypatch.setenv("COACH_MCP_AUTH_REQUIRED", "true")
+
+        with pytest.raises(MCPAuthConfigError, match="COACH_MCP_AUTH_TOKEN"):
+            create_app()
 
     def test_sets_application_metadata(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """The application exposes the Coach Web title and the resolved version (#198)."""

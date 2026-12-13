@@ -293,3 +293,100 @@ class TestGetAthleteProfile:
         assert profile.weight_kg == 70.0
         assert profile.max_hr == 185
         assert profile.resting_hr == 48
+
+
+class TestBearerTokenTransport:
+    """Shared bearer token on both transports (MADR-0034 F1, #467 AC1)."""
+
+    async def test_sse_transport_sends_the_bearer_header(self) -> None:
+        """A configured token reaches the SSE transport as an Authorization header."""
+        mock_session = MagicMock()
+        mock_session.initialize = AsyncMock()
+        mock_transport = _mock_transport((MagicMock(), MagicMock()))
+
+        with patch(
+            "coach_web.mcp_client.sse_client",
+            return_value=mock_transport,
+        ) as mock_sse:
+            with patch(
+                "coach_web.mcp_client.ClientSession",
+                return_value=mock_session,
+            ):
+                client = MCPClient(
+                    "http://coach-mcp:8000/sse",
+                    auth_token="unit-test-token",  # noqa: S106
+                )
+                await client.connect()
+
+        mock_sse.assert_called_once_with(
+            "http://coach-mcp:8000/sse",
+            headers={"Authorization": "Bearer unit-test-token"},
+        )
+
+    async def test_streamable_http_transport_sends_the_bearer_header(self) -> None:
+        """A configured token reaches the streamable-HTTP client as a header."""
+        mock_session = MagicMock()
+        mock_session.initialize = AsyncMock()
+        mock_http_client = MagicMock()
+        mock_http_client.aclose = AsyncMock()
+
+        with patch(
+            "coach_web.mcp_client.httpx.AsyncClient",
+            return_value=mock_http_client,
+        ) as http_cls:
+            with patch(
+                "coach_web.mcp_client.streamable_http_client",
+                return_value=_mock_transport((MagicMock(), MagicMock())),
+            ):
+                with patch(
+                    "coach_web.mcp_client.ClientSession",
+                    return_value=mock_session,
+                ):
+                    client = MCPClient(
+                        "http://coach-mcp:8000/mcp",
+                        auth_token="unit-test-token",  # noqa: S106
+                    )
+                    await client.connect()
+
+        http_cls.assert_called_once_with(
+            headers={"Authorization": "Bearer unit-test-token"},
+        )
+
+    async def test_sse_transport_omits_the_header_without_a_token(self) -> None:
+        """No token (dev mode) → no Authorization header on the SSE transport."""
+        mock_session = MagicMock()
+        mock_session.initialize = AsyncMock()
+        mock_transport = _mock_transport((MagicMock(), MagicMock()))
+
+        with patch(
+            "coach_web.mcp_client.sse_client",
+            return_value=mock_transport,
+        ) as mock_sse:
+            with patch(
+                "coach_web.mcp_client.ClientSession",
+                return_value=mock_session,
+            ):
+                client = MCPClient("http://coach-mcp:8000/sse", auth_token="")
+                await client.connect()
+
+        mock_sse.assert_called_once_with("http://coach-mcp:8000/sse")
+
+    async def test_streamable_http_transport_omits_the_header_without_a_token(self) -> None:
+        """No token (dev mode) → no httpx client carrying an Authorization header."""
+        mock_session = MagicMock()
+        mock_session.initialize = AsyncMock()
+
+        with patch("coach_web.mcp_client.httpx.AsyncClient") as http_cls:
+            with patch(
+                "coach_web.mcp_client.streamable_http_client",
+                return_value=_mock_transport((MagicMock(), MagicMock())),
+            ) as mock_http:
+                with patch(
+                    "coach_web.mcp_client.ClientSession",
+                    return_value=mock_session,
+                ):
+                    client = MCPClient("http://coach-mcp:8000/mcp", auth_token=None)
+                    await client.connect()
+
+        http_cls.assert_not_called()
+        mock_http.assert_called_once_with("http://coach-mcp:8000/mcp")
