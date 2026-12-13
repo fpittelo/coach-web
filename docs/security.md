@@ -12,7 +12,7 @@ This data is subject to the **Swiss Federal Act on Data Protection (nLPD / FADP)
 
 ## Access-Control Boundary (ADR-007; OIDC implementation from #65)
 
-**Loopback binding is the primary access control; the Google OIDC email whitelist is defense-in-depth.** All lanes bind `127.0.0.1` only — the application is unreachable from the network by construction. On the prod lane, OIDC adds an authentication layer on top (the lane that can mutate real data via `POST /api/plan/approve`); dev/qa run `AUTH_ENABLED=false`:
+**Loopback binding is the primary access control; the Google OIDC email whitelist is defense-in-depth.** All lanes bind `127.0.0.1` only — the application is unreachable from the network by construction. On the prod lane, OIDC adds an authentication layer on top (the lane that can mutate real data via direct single-event CRUD and the weekly `POST /api/week/approve` batch); dev/qa run `AUTH_ENABLED=false`:
 
 - **Google OIDC authorization-code flow** (`/auth/login` → `/auth/callback`): ID tokens are verified as RS256 against the Google JWKS with pinned issuer (both documented Google `iss` forms accepted), pinned audience, single-use nonce binding and a mandatory `email_verified` claim.
 - **Whitelist enforcement**: only emails in `AUTH_WHITELIST_EMAILS` (default: `frederic.pitteloud@gmail.com`) may obtain a session — checked at login **and** re-checked on every authenticated request (403 otherwise). An empty whitelist rejects everyone (fail closed).
@@ -314,12 +314,13 @@ graph TD
 
 ### Boundary B6 — Plan approval & direct calendar writes: repudiation
 
-`POST /api/plan/approve` is state-changing (schedules workouts on Intervals.icu). Repudiation is mitigated by a two-leg trail:
+The human-approved write boundary is the weekly batch `POST /api/week/approve` (the legacy single-workout `POST /api/plan/approve` path was retired in #468). It is state-changing (schedules workouts on Intervals.icu). Repudiation is mitigated by:
 
-> **As-built (MADR-0033, #442/#443 — @cyber-security verdict C1/C2, 2026-12-12):** the GitHub-commit attestation leg is **retired** — the app no longer commits to `fpittelo/coach`, and the 3rd sidecar is gone from the pod. For `POST /api/plan/approve` the post-state trail is **two legs**: (i) the Intervals.icu calendar workout record (externally held, content-bearing) and (ii) the dedicated structured approval log line (`event=plan_approval`, metadata-only per MADR-0034 C6) shipped as #442 code (condition C1) — this flow writes no `plan_drafts` row (that store is the weekly `POST /api/week/approve` flow, unchanged). Accepted residual (n=1): external write-attestation dropped from two services to one.
+> **Historical (MADR-0033, #442/#443):** the retired single-workout `POST /api/plan/approve` flow carried a two-leg trail (Intervals.icu record + the `event=plan_approval` log line); it is no longer a write boundary (#468).
 
 1. **Intervals.icu workout records** — scheduled workouts are queryable in the athlete's calendar (the single external write-attestation leg).
-2. **Local structured application logs** — the `event=plan_approval` line (plan id, correlation id, sanitized `intervals_event_id`, outcome, UTC timestamp, `duration_ms`) plus container stdout captured by the Docker host; secrets never logged. **Cloud Logging is gone** (retired with the GCP topology, #111); the local log retention policy is documented in the admin guide (bounded Docker log rotation, secret redaction).
+2. **Persisted weekly draft** — the approved `plan_drafts` row records the week, its status and the per-day outcomes.
+3. **Local structured application logs** — container stdout captured by the Docker host; secrets never logged. **Cloud Logging is gone** (retired with the GCP topology, #111); the local log retention policy is documented in the admin guide (bounded Docker log rotation, secret redaction).
 
 Because a single whitelisted identity is admitted, any approval is attributable to the owner by construction. **Residual:** an unattended unlocked browser could approve on the owner's behalf — accepted for a single-tenant personal app; session TTL bounded (`AUTH_SESSION_TTL_SECONDS=3600`).
 
@@ -386,8 +387,8 @@ retired** — they predate MADR-0025.
 | **Information Disclosure** | Workout prose or tool-result bodies reach logs | `coach-web` logs metadata only: tool name, structurally-safe `event_id`, outcome status, duration/counts — never `name`, `description`, `workout_doc` or payload bodies (C6a). **Two-tier reality:** `coach-mcp`'s stderr audit records redacted full arguments (training prose included; `redact_structure` strips secrets only) — residual **R8**, routed to `fpittelo/coach#127`; no system-wide "zero prose logged" claim is made (C6b). |
 
 **Human approval remains the security boundary for everything else:** the 7 other `coach-mcp`
-writes, batch/activity/wellness writes, and `POST /api/plan/approve` (which re-validates the exact
-`PlanProposal` JSON). The direct-write exception is limited to the three single-event calendar
+writes, batch/activity/wellness writes, and `POST /api/week/approve` (which re-validates the exact
+`WeeklyPlanDraft` JSON). The direct-write exception is limited to the three single-event calendar
 mutations recorded in [MADR-0034](adr/0034-direct-conversational-calendar-writes.md);
 every residual risk **R1–R8** is PO-accepted under the 2026-11-26 `n=1` decision.
 
@@ -396,9 +397,9 @@ remains `Literal["user", "assistant"]` (never widened to `system`/`tool`):
 `src/coach_web/models.py`, pinned by `tests/test_models.py` (`TestChatMessage` rejects a forged
 `system` role). **C7** — the stored-window entry/length caps (`AgentStreamRequest` bounds the user
 message; the server-owned thread window is bounded in `conversation.py`) and the human approval gate
-for non-event writes (`POST /api/plan/approve` re-validates the exact `PlanProposal`;
+for non-event writes (`POST /api/week/approve` re-validates the exact `WeeklyPlanDraft`;
 `AGENT_MAX_TOOL_ITERATIONS` bounds tool loops) remain, pinned by `tests/test_models.py` and
-`tests/test_plan_approval.py`; any future server-side persistence change requires a new STRIDE review.
+`tests/test_week_api.py`; any future server-side persistence change requires a new STRIDE review.
 
 ### Boundary B11 — Encrypted backup artifacts (MADR-0008 C2, #296/#297)
 
@@ -430,7 +431,7 @@ Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-eval'; st
 |:---|:---|:---|
 | **Spoofing** | Any local process reaches loopback; DNS rebinding; forged session; replayed OIDC state; forged client history (closed — B10) | Loopback binding primary + OIDC whitelist (prod); `TrustedHostMiddleware` Host allowlist (#118); HS256 session with pinned iss/aud; single-use OIDC state/nonce; history no longer accepted from the wire — server-owned encrypted thread (B10) |
 | **Tampering** | Cookie/API tampering; container escape; cross-origin mutation; untrusted LLM/MCP content → DOM (B9) or → direct calendar writes (B10); tampered backup artifact (B11) | HS256 signature + algorithm pinning; non-root/read-only/`cap_drop: ALL` containers; `SameSite=Lax` + lane-scoped CORS; DOMPurify sanitization of assistant-only `x-html` (B9 — implemented, #81); CSP middleware stamps the minimal policy on every response (#84); C1–C4 pre-hub event-write guards (B10, MADR-0034); Fernet authenticated envelope — tampered backups fail closed at restore (B11) |
-| **Repudiation** | Owner denies an approval or a direct calendar mutation | Intervals.icu records + the structured `event=plan_approval` log line + server-owned encrypted transcript + local structured logs (secret-redacted); single whitelisted identity; sidecar audit is `caller="anonymous"` until #467 (R5) |
+| **Repudiation** | Owner denies an approval or a direct calendar mutation | Intervals.icu records + the persisted `plan_drafts` row + server-owned encrypted transcript + local structured logs (secret-redacted); single whitelisted identity; sidecar audit is `caller="anonymous"` until #467 (R5) |
 | **Information Disclosure** | Plaintext env secrets; sidecar secret leakage; biometric data to OpenRouter; backup artifact leaving the host (B11) | `chmod 600` gitignored env files + LUKS; per-service secret scoping; OpenRouter assessment (#112); Fernet-encrypted whole-file backup envelope, key never co-located with backups (B11) |
 | **Denial of Service** | Sidecar crash silently passing the gate; upstream stalls; lost `DATA_ENCRYPTION_KEY` (B11) | Pre-flight exact service-set assertion via `ps -a` (#113); upstream timeouts; agent tool-iteration cap; key escrow (password manager + offline copy) + rehearsed key recovery (B11) |
 | **Elevation of Privilege** | `docker` group = root-equivalent; leaked lane file; path traversal; Alpine directive injection (B9) | Documented accepted local trust assumption; per-service secret scoping; default-deny path normalization; non-root containers; DOMPurify strips `x-` directives + CSP `script-src 'self'` (B9 — implemented, #81/#84) |
@@ -620,7 +621,7 @@ Current acceptances (2026-11-14): 8 unfixed debian 13.7 (trixie) OS packages in 
 | 7 | Data minimization | ✅ | Pertinent metrics only; no client-side persistence; secrets never logged |
 | 8 | No persistent browser storage of personal data | ✅ | No `localStorage`/`IndexedDB`; identity-only cookies |
 | 9 | Encryption in transit | ✅ | HTTPS/TLS to Google, OpenRouter, Intervals.icu; loopback plain HTTP accepted (local, single-user) |
-| 10 | Audit trail | ✅ | Intervals.icu records + the structured `event=plan_approval` log line + local structured logs (secret-redacted); the GitHub-commit leg is retired (MADR-0033, B6) |
+| 10 | Audit trail | ✅ | Intervals.icu records + the persisted `plan_drafts` row + local structured logs (secret-redacted); the GitHub-commit leg is retired (MADR-0033, B6) |
 
 ---
 

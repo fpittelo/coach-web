@@ -148,11 +148,7 @@ from coach_web.microcycle import (
     write_week_days,
 )
 from coach_web.mirror import mirror_debrief_to_icu
-from coach_web.models import (
-    AgentStreamRequest,
-    PlanApprovalRequest,
-    PlanApprovalResponse,
-)
+from coach_web.models import AgentStreamRequest
 from coach_web.objectives import (
     ObjectiveProfile,
     ObjectiveProfileResponse,
@@ -170,7 +166,6 @@ from coach_web.periodization import (
     resolve_phase_status,
     validate_plan_coverage,
 )
-from coach_web.plan_approval import approve_plan, log_plan_approval, resolve_plan_date
 from coach_web.session_context import (
     SessionMetricsLedger,
     SessionMetricsTurnContext,
@@ -1529,34 +1524,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             threads_deleted=threads_deleted,
             messages_deleted=messages_deleted,
         )
-
-    @application.post("/api/plan/approve", response_model=PlanApprovalResponse, tags=["plan"])
-    async def approve_plan_endpoint(
-        request: Request,
-        payload: PlanApprovalRequest,
-    ) -> PlanApprovalResponse:
-        """Approve a plan proposal and schedule it on Intervals.icu.
-
-        One side effect only (MADR-0033): the workout is created through
-        ``coach-mcp__intervals_create_event``. Every attempt — approved, failed
-        or refused — emits the C1 structured approval log line (metadata only).
-        """
-        settings: Settings = request.app.state.settings
-        factory = getattr(request.app.state, "hub_factory", MCPClientHub.from_settings)
-        hub = factory(settings)
-        started = time.monotonic()
-        try:
-            async with hub:
-                return await approve_plan(hub, payload.plan)
-        except MCPHubError as exc:
-            log_plan_approval(
-                payload.plan,
-                resolve_plan_date(payload.plan),
-                intervals_event_id=None,
-                outcome="refused",
-                duration_ms=(time.monotonic() - started) * 1000,
-            )
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @application.post("/api/week/approve", response_model=WeekApprovalResponse, tags=["plan"])
     async def approve_week_endpoint(

@@ -40,7 +40,7 @@ from coach_web.config import Settings
 from coach_web.debrief import RpeRequest
 from coach_web.mcp_hub import COACH_SERVER, MCPClientHub
 from coach_web.microcycle import WeeklyPlanDraft
-from coach_web.models import ChatMessage, PlanProposal
+from coach_web.models import ChatMessage
 from coach_web.periodization import PeriodizationProposal
 from coach_web.suggestions import (
     TurnOutcome,
@@ -71,9 +71,6 @@ Normal turns still stop on the first non-tool reply.
 OPENROUTER_CHAT_COMPLETIONS_PATH = "/chat/completions"
 """Relative path of the OpenRouter chat-completions endpoint."""
 
-PROPOSE_PLAN_TOOL = "propose_plan"
-"""Name of the synthetic tool the model calls to submit a structured plan."""
-
 PROPOSE_WEEK_PLAN_TOOL = "propose_week_plan"
 """Name of the synthetic tool the model calls to submit a weekly microcycle (#168)."""
 
@@ -88,11 +85,6 @@ ICU_COMPLIANCE_TOOL = "icu_get_workout_compliance"
 
 ICU_COMPLETED_SESSIONS_TOOL = "icu_get_completed_sessions"
 """Raw coach-mcp tool whose result joins executed load into the card (#190)."""
-
-PLAN_VALIDATION_UI_MESSAGE = (
-    "Invalid plan proposal — the coach will retry with corrected arguments."
-)
-"""Generic UI-facing validation failure message (nLPD: no plan data echoed)."""
 
 WEEK_PLAN_VALIDATION_UI_MESSAGE = (
     "Invalid weekly plan — the coach will retry with corrected arguments."
@@ -1171,7 +1163,6 @@ class CoachAgent:
         hub_tools = self.hub.list_all_tools()
         tools = [
             *filter_model_tools(hub_tools),
-            plan_tool_schema(),
             week_plan_tool_schema(),
             periodization_tool_schema(),
             rpe_request_tool_schema(),
@@ -1219,11 +1210,7 @@ class CoachAgent:
                     data={"id": call["id"], "name": call["name"], "arguments": arguments},
                 )
                 yield AgentEvent(type="tool_start", data={"id": call["id"], "name": call["name"]})
-                if call["name"] == PROPOSE_PLAN_TOOL:
-                    result, plan_events = self._handle_plan_proposal(arguments)
-                    for event in plan_events:
-                        yield event
-                elif call["name"] == PROPOSE_WEEK_PLAN_TOOL:
+                if call["name"] == PROPOSE_WEEK_PLAN_TOOL:
                     result, week_events = self._handle_week_plan_proposal(arguments)
                     for event in week_events:
                         yield event
@@ -1417,49 +1404,6 @@ class CoachAgent:
         return messages
 
     @staticmethod
-    def _handle_plan_proposal(arguments: dict[str, Any]) -> tuple[str, list[AgentEvent]]:
-        """Validate a plan proposal and build its approval events.
-
-        A payload nested under a single ``params`` key (a shape some models
-        emit) is unwrapped before validation. On failure the model receives
-        field-level detail without the rejected values, the UI only receives a
-        generic error message, and the full validation error is logged
-        server-side (nLPD: plan data never reaches browser-facing surfaces).
-        """
-        candidate = arguments
-        if set(arguments) == {"params"} and isinstance(arguments["params"], dict):
-            candidate = arguments["params"]
-        try:
-            plan = PlanProposal.model_validate(candidate)
-        except ValidationError as exc:
-            logger.warning("Rejected plan proposal arguments: %s", exc.errors())
-            # nLPD: project the model-facing detail down to loc/type only.
-            # ``include_input=False`` strips ``input`` but NOT ``msg``/``ctx``,
-            # and custom validators embed the rejected value in their message
-            # on the semantic branch. Enforcing value-freeness centrally at the
-            # emission point protects against ALL current and future validators;
-            # the model still learns WHICH field is wrong (``loc``) and can
-            # self-correct (formats are documented in the tool schema).
-            detail = [
-                {"loc": err.get("loc"), "type": err.get("type")}
-                for err in exc.errors(include_url=False, include_input=False)
-            ]
-            return json.dumps({"error": f"Invalid plan proposal: {detail}"}), [
-                AgentEvent(
-                    type="error",
-                    data={"message": PLAN_VALIDATION_UI_MESSAGE},
-                )
-            ]
-
-        payload = plan.model_dump()
-        events = [
-            AgentEvent(type="plan", data={"plan": payload}),
-            AgentEvent(type="plan_proposal", data={"plan": payload}),
-        ]
-        result = json.dumps({"status": "plan_proposal_emitted", "title": plan.title})
-        return result, events
-
-    @staticmethod
     def _handle_week_plan_proposal(arguments: dict[str, Any]) -> tuple[str, list[AgentEvent]]:
         """Validate a weekly plan draft and build its ``week_plan`` event.
 
@@ -1618,23 +1562,6 @@ def _value_free_detail(err: Any) -> dict[str, Any]:
     if not err.get("loc"):
         entry["msg"] = err.get("msg")
     return entry
-
-
-def plan_tool_schema() -> dict[str, Any]:
-    """Return the synthetic ``propose_plan`` tool schema for the model."""
-    return {
-        "type": "function",
-        "function": {
-            "name": PROPOSE_PLAN_TOOL,
-            "description": (
-                "Propose a structured workout plan for the athlete to approve "
-                "before it is scheduled. Pass every plan field (title, week_id, "
-                "summary, steps, ...) as top-level tool arguments; never nest "
-                "them under a params key."
-            ),
-            "parameters": PlanProposal.model_json_schema(),
-        },
-    }
 
 
 def week_plan_tool_schema() -> dict[str, Any]:

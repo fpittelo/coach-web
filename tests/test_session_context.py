@@ -333,7 +333,6 @@ def test_drilldown_tools_are_non_baseline_pass_throughs(tool_name: str) -> None:
     (
         "github-mcp__get_issue",
         "github-mcp__create_issue",
-        "propose_plan",
         "propose_week_plan",
         "propose_periodization",
         "request_rpe",

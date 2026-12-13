@@ -406,10 +406,10 @@ class TestGenericValidationHandler:
         assert response.json()["detail"] == GENERIC_422_DETAIL
         assert "x" * 100 not in response.text
 
-    def test_plan_approval_rejects_malformed_payload_generically(self, migrated_db: Path) -> None:
-        """The plan approval endpoint's 422 carries the generic detail."""
+    def test_week_approval_rejects_malformed_payload_generically(self, migrated_db: Path) -> None:
+        """The weekly approval endpoint's 422 carries the generic detail."""
         with TestClient(create_app()) as client:
-            response = client.post("/api/plan/approve", json={})
+            response = client.post("/api/week/approve", json={})
 
         assert response.status_code == 422
         assert response.json()["detail"] == GENERIC_422_DETAIL

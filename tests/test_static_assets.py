@@ -65,14 +65,9 @@ automatically (self-healing — the locked KIS cut drops a "jump to latest"
 pill). Token-time scrolls are instant (behavior "auto"), and a
 prefers-reduced-motion media query disables the looping animations.
 
-Issue #82 removes the v0.5 plan aside (`.panel.plan`): the proposed plan
-renders as a single inline conversation card beneath the assistant message
-that proposed it — planMessageIndex pins the card to the proposing message,
-and a new proposal replaces the previous card (KIS: no stacked plan
-history). The approve/reject contract is untouched (exact PlanProposal JSON
-to POST /api/plan/approve; reject dismisses the card and clears plan
-state), and the 4-column interval table scrolls inside an overflow wrapper
-with a ≤375px stacking fallback so nothing overflows mobile (AC3).
+Issue #82's single-workout inline plan card was retired in #468 together
+with the legacy `propose_plan` / `POST /api/plan/approve` path; the weekly
+card (#168) remains the plan-approval surface.
 
 Issue #83 delivers the composer ergonomics: the single-line <input> becomes
 a <textarea rows="1"> that auto-grows with content up to a ~5-line cap
@@ -126,11 +121,7 @@ than the 26rem masthead allowance (landscape phones), the .chat height
 calc clamps to 0 and the panel degenerates — a 14rem min-height floor
 keeps the panel and its pinned composer usable while staying below the
 computed height on typical portrait phones, so the #83 behavior is
-unchanged there. The plan card's step loop no longer shadows the message
-loop's ``index`` binding (renamed ``stepIndex``, behavior-identical), and
-the PLAN_CARD_TEMPLATE literal is collapsed to a single literal — the
-only black-stable readable form at line-length 100 — without changing
-assertions.
+unchanged there.
 
 Issue #180 adds the sign-in affordance for auth-enabled lanes: the public
 landing route injects a "Sign in" link into the identity bar for
@@ -237,15 +228,6 @@ VENDOR_DIR = STATIC_DIR / "vendor"
 # / route serves static/landing.html, so no Python constant reads this marker
 # any more — the literal is pinned here as shipped markup.
 SIGNIN_SLOT_PREFIX = "<!-- #180 signin-slot:"
-
-# The inline plan card template (#82): pinned to the proposing assistant
-# message via planMessageIndex (AC4 — single active card). One literal
-# (#150): the v0.5 mid-attribute implicit concatenation was easy to
-# misread, and black collapses any concat of this literal onto a single
-# line anyway (line-length 100), so the readable form is the literal itself.
-PLAN_CARD_TEMPLATE = (
-    "<template x-if=\"message.role === 'assistant' && plan && planMessageIndex === index\">"
-)
 
 # v0.7 palette (ADR-006) plus one functional addition: --error (red-700). The
 # v0.3 contract overloaded #ff0000 as both brand accent and error color; with
@@ -621,8 +603,10 @@ class TestSwissMinimalistContract:
         assert 'fetch("/api/agent/stream"' in script
         assert 'method: "POST"' in script
         assert "getReader()" in script
-        assert "/api/plan/approve" in script
-        assert "plan_proposal" in script
+        assert "/api/week/approve" in script
+        # #468 retires the legacy single-workout approval path.
+        assert "/api/plan/approve" not in script
+        assert "plan_proposal" not in script
 
     def test_stream_payload_carries_message_and_briefing_in_body(self) -> None:
         """Message and briefing travel in the POST body — never in a URL (AC4).
@@ -653,18 +637,6 @@ class TestSwissMinimalistContract:
         # The in-flight assistant placeholder still anchors the streaming
         # message index (the #79/#84 stream contract is unchanged).
         assert 'this.messages.push({ role: "assistant", content: "" })' in script
-
-    def test_application_script_renders_plan_fields(self) -> None:
-        """The plan card surfaces date, title, watts, duration and intervals."""
-        html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-
-        assert "plan.title" in html
-        assert "plan.date" in html
-        assert "plan.steps" in html
-        assert "target_power_watts" in html
-        assert "duration_minutes" in html
-        assert "approvePlan()" in html
-        assert "rejectPlan()" in html
 
     def test_vendor_directory_is_self_contained(self) -> None:
         """The vendor directory ships Alpine, marked, DOMPurify and fonts locally."""
@@ -855,10 +827,6 @@ class TestIdentityBarContract:
         assert "this.messages = []" in reset
         assert "this.thoughts = []" in reset
         assert "this.tools = []" in reset
-        # Plan card and its approval state are cleared (the card pin too, #82).
-        assert "this.plan = null" in reset
-        assert "this.planMessageIndex = -1" in reset
-        assert 'this.approval = { state: "idle", message: "" }' in reset
         # Composer input is cleared.
         assert 'this.input = ""' in reset
 
@@ -906,8 +874,6 @@ class TestIdentityBarContract:
             "tool_call",
             "tool_start",
             "tool_result",
-            "plan_proposal",
-            "plan",
             "week_plan",
             "periodization_plan",
             "error",
@@ -1124,22 +1090,6 @@ class TestMarkdownRenderingContract:
         assert "document.write" not in script
         # Exactly one sanitize call: the default-config helper.
         assert script.count("DOMPurify.sanitize") == 1
-
-    def test_plan_card_is_not_markdown_rendered(self) -> None:
-        """AC5: the plan card stays structured Pydantic→HTML (x-text only).
-
-        Rewritten for #82: the card is the inline conversation card beneath
-        the proposing assistant message (the v0.5 aside is removed).
-        """
-        html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-        card_at = html.index(PLAN_CARD_TEMPLATE)
-        card_block = html[card_at : html.index("</article>", card_at)]
-
-        assert "x-html" not in card_block
-        assert "renderMarkdown" not in card_block
-        # The approve-flow contract is untouched.
-        assert "approvePlan()" in card_block
-        assert "rejectPlan()" in card_block
 
 
 class TestStreamPhaseContract:
@@ -1622,158 +1572,6 @@ class TestAutoScrollContract:
         assert ".thinking-dots .dot" in media
         assert "animation: none" in media
         assert "scroll-behavior: auto" in media
-
-
-class TestInlinePlanCardContract:
-    """Inline plan-approval conversation card (#82, ADR-006 single column).
-
-    The v0.5 plan aside (``.panel.plan``) is removed: the proposed plan
-    renders as a single conversation card beneath the assistant message that
-    proposed it. KIS cut: one active card — a new proposal replaces the
-    previous one (no stacked plan history). The approve/reject POST contract
-    is untouched (exact ``PlanProposal`` JSON to ``POST /api/plan/approve``),
-    reject dismisses the card and clears plan state, and the 4-column
-    interval table scrolls inside an overflow wrapper with a ≤375px stacking
-    fallback so nothing overflows mobile.
-
-    No Node toolchain (ADR-006 §5): JS is contracted via source assertions,
-    the same way as the stream, phase and auto-scroll contracts above.
-    """
-
-    def _html(self) -> str:
-        return (STATIC_DIR / "index.html").read_text(encoding="utf-8")
-
-    def _script(self) -> str:
-        return (STATIC_DIR / "app.js").read_text(encoding="utf-8")
-
-    def _css(self) -> str:
-        return (STATIC_DIR / "styles.css").read_text(encoding="utf-8").lower()
-
-    # --- AC1: aside removed, card inline in the chat flow ----------------------
-
-    def test_plan_aside_is_removed(self) -> None:
-        """The v0.5 `.panel.plan` aside and its placeholder are gone (AC1)."""
-        html = self._html()
-
-        assert '<aside class="panel plan"' not in html
-        assert "Plan approval</h2>" not in html
-        assert "plan-placeholder" not in html
-
-    def test_plan_card_renders_beneath_the_proposing_message(self) -> None:
-        """AC1: the card is a child of the message loop, after the bubble."""
-        html = self._html()
-
-        assert PLAN_CARD_TEMPLATE in html, "inline plan card template missing"
-
-        log_at = html.index('<div class="chat-log"')
-        loop_at = html.index('<template x-for="(message, index) in messages"')
-        bubble_at = html.index('x-html="renderMarkdown(message.content)"')
-        card_at = html.index(PLAN_CARD_TEMPLATE)
-        composer_at = html.index('<form class="composer"')
-
-        # The card lives inside the chat log's message loop, beneath the
-        # assistant bubble it belongs to, and above the composer.
-        assert log_at < loop_at < bubble_at < card_at < composer_at
-
-    def test_plan_step_loop_does_not_shadow_the_message_index(self) -> None:
-        """AC2 (#150): the step loop index no longer shadows the message index.
-
-        The plan card is nested inside the message loop, whose ``index``
-        pins the card via ``planMessageIndex === index``; the step loop's
-        own binding shadowed that name. Renaming it to ``stepIndex`` is
-        behavior-identical — the loop body only used it as the x-for key.
-        """
-        html = self._html()
-
-        assert (
-            '<template x-for="(step, stepIndex) in plan.steps" :key="stepIndex">' in html
-        ), "step loop must bind its own stepIndex"
-        assert "(step, index)" not in html, "shadowed step index still present"
-
-    # --- AC4: single active card pinned to the proposing message ---------------
-
-    def test_card_is_pinned_to_the_proposing_message_index(self) -> None:
-        """AC4: planMessageIndex pins the card to the proposing message."""
-        html = self._html()
-        script = self._script()
-
-        assert "planMessageIndex === index" in html
-        assert "planMessageIndex: -1" in script
-
-        for event in ("plan_proposal", "plan"):
-            handler = _rule_block(script, f"{event}: (event) =>")
-            assert "this.planMessageIndex = index" in handler, event
-
-    def test_new_proposal_replaces_the_previous_card(self) -> None:
-        """AC4: one plan slot — a new stream clears and re-pins the card."""
-        script = self._script()
-        start = _rule_block(script, "startStream(message)")
-
-        assert "this.plan = null" in start
-        assert "this.planMessageIndex = -1" in start
-        # The card clears before the fetch dispatches: the new turn starts
-        # with no card, and the next proposal re-pins a fresh one.
-        assert start.index("this.planMessageIndex = -1") < start.index('fetch("/api/agent/stream"')
-
-    # --- AC2: approve/reject end-to-end contract preserved ----------------------
-
-    def test_approval_messages_reflect_the_single_intervals_effect(self) -> None:
-        """#442: no GitHub push remains — the else branch means the approval failed.
-
-        The plan approval is a single Intervals.icu scheduling step
-        (MADR-0033), so emitted statuses are ``approved | failed``: the former
-        "partially pushed" copy would misdescribe a failed scheduling call.
-        """
-        approve = _rule_block(self._script(), "approvePlan()")
-
-        assert "Scheduling plan…" in approve
-        assert "Plan approved and scheduled." in approve
-        assert "Plan approval failed. Review the server logs." in approve
-        assert "pushed" not in approve
-
-    def test_approve_post_contract_is_unchanged(self) -> None:
-        """AC2: approve posts the exact PlanProposal JSON wrapper (#82)."""
-        script = self._script()
-        html = self._html()
-
-        assert 'fetch("/api/plan/approve"' in script
-        assert "body: JSON.stringify({ plan: this.plan })" in script
-        assert '@click="approvePlan()"' in html
-        assert (
-            ":disabled=\"approval.state === 'submitting'"
-            " || approval.state === 'approved'\"" in html
-        )
-
-    def test_reject_dismisses_the_card_and_clears_state(self) -> None:
-        """AC2: reject clears the plan, its pin and the approval state."""
-        reject = _rule_block(self._script(), "rejectPlan()")
-
-        assert "this.plan = null" in reject
-        assert "this.planMessageIndex = -1" in reject
-        assert 'this.approval = { state: "idle", message: "" }' in reject
-
-    # --- AC3: interval table never overflows mobile ------------------------------
-
-    def test_interval_table_scrolls_inside_its_wrapper(self) -> None:
-        """AC3: the 4-column table scrolls in an overflow-x wrapper."""
-        html = self._html()
-        css = self._css()
-
-        wrap = _rule_block(css, ".plan-table-wrap")
-        assert "overflow-x: auto" in wrap
-
-        wrap_at = html.index('class="plan-table-wrap"')
-        table_at = html.index('<table class="interval-table"')
-        assert wrap_at < table_at, "interval table must live inside the scroll wrapper"
-
-    def test_plan_card_stacks_at_375px(self) -> None:
-        """AC3: at ≤375px the plan meta grid stacks to a single column."""
-        css = self._css()
-        media = _media_block(css, "@media (max-width: 375px)")
-
-        assert media, "≤375px media query missing"
-        assert ".plan-meta" in media
-        assert "grid-template-columns: 1fr" in media
 
 
 class TestComposerErgonomicsContract:
@@ -2299,7 +2097,6 @@ class TestFloatingComposerContract:
         endpoints = set(re.findall(r'fetch\("([^"]+)"', script))
         assert endpoints <= {
             "/api/agent/stream",
-            "/api/plan/approve",
             "/api/week/approve",
             "/api/periodization/approve",
             "/api/debrief",
@@ -4332,39 +4129,15 @@ class TestDebriefSummaryCardContract:
         assert ".rpe-mirror-field" in self._css()
 
 
-class TestSvgStepProfileContract:
-    """SVG interval step profile & week-card zone chips (#235, epic #214-A).
+class TestWeeklyZoneChipContract:
+    """Week-card per-day intensity zone chips (#235 AC4, epic #214-A).
 
-    The structured workout plan renders as an inline SVG step profile inside
-    the existing plan card — one bar per step, bar height proportional to
-    the step's target intensity, with the target watts/% and cadence labels
-    bound as x-text beside each bar. The weekly plan card gains a per-day
-    intensity zone chip derived from the already-delivered payload.
+    The weekly plan card renders a per-day intensity chip derived from the
+    already-delivered payload. Word + color (never color alone, #165).
 
-    Hard repo posture pinned here:
-
-    1. CSP (precedent #207): the profile is sized/positioned via SVG
-       presentation attributes and classes — NO inline style attributes and
-       NO event handlers anywhere in the new markup; the visualization is
-       static.
-    2. No new I/O (AC2): the profile derives every value from the plan data
-       already carried by the SSE plan payloads — no fetch, no new
-       endpoint, no CSP change.
-    3. Accessibility (AC3): the profile block carries ONE accessible name
-       (role="img" + aria-label summary); the existing interval table stays
-       as the accessible per-step alternative.
-    4. Word + color chips (AC4 / #165 posture): the zone chip renders its
-       word via x-text next to its color class — never color alone.
-
-    Alpine SVG limitation (verified against the vendored Alpine 3.14.9
-    build): ``<template>`` directives cannot live INSIDE ``<svg>`` — the
-    HTML parser creates an SVG-namespaced element without a ``content``
-    document fragment, so Alpine cannot iterate it. The profile therefore
-    renders one inline ``<svg>`` bar per step from an HTML-context x-for
-    loop, with rect geometry bound via Alpine attribute bindings
-    (SVG presentation attributes — CSP-clean).
-
-    Source-level assertions only (ADR-006 §5 — no Node toolchain).
+    Source-level assertions only (ADR-006 §5 — no Node toolchain). The SVG
+    step profile that shared this class was retired with the single-workout
+    plan card in #468; its styling remains only in the stylesheet.
     """
 
     WEEK_CARD_TEMPLATE = (
@@ -4381,163 +4154,10 @@ class TestSvgStepProfileContract:
     def _css(self) -> str:
         return (STATIC_DIR / "styles.css").read_text(encoding="utf-8").lower()
 
-    def _plan_card(self) -> str:
-        html = self._html()
-        card_at = html.index(PLAN_CARD_TEMPLATE)
-        return html[card_at : html.index("</article>", card_at)]
-
     def _week_card(self) -> str:
         html = self._html()
         card_at = html.index(self.WEEK_CARD_TEMPLATE)
         return html[card_at : html.index("</article>", card_at)]
-
-    def _profile_block(self) -> str:
-        """The step-profile region: from its container to the action row."""
-        card = self._plan_card()
-        start = card.index('class="step-profile"')
-        return card[start : card.index('class="plan-actions"', start)]
-
-    # --- AC1: inline SVG step profile inside the plan card ----------------------
-
-    def test_step_profile_renders_inline_svg_bars_in_the_plan_card(self) -> None:
-        """AC1: one inline SVG bar per step inside the plan card markup."""
-        profile = self._profile_block()
-
-        assert 'class="step-profile"' in profile
-        assert 'x-for="(bar, barIndex) in stepProfileRows(plan)"' in profile
-        assert 'class="step-profile-bar"' in profile
-        assert "<rect" in profile
-        assert 'viewBox="0 0 24 100"' in profile
-        assert 'preserveAspectRatio="none"' in profile
-        # Bar geometry rides SVG presentation attributes (CSP-clean) —
-        # never the style attribute.
-        assert 'x="0"' in profile
-        assert 'width="24"' in profile
-        assert ':y="100 - bar.height"' in profile
-        assert ':height="bar.height"' in profile
-        # The profile hides itself when the payload carries no steps.
-        assert 'x-show="plan.steps && plan.steps.length > 0"' in profile
-
-    def test_step_profile_sits_above_the_existing_step_table(self) -> None:
-        """AC1/AC3: visual profile first, detailed table second; both stay."""
-        card = self._plan_card()
-
-        profile_at = card.index('class="step-profile"')
-        wrap_at = card.index('class="plan-table-wrap"')
-        table_at = card.index('<table class="interval-table"')
-        assert profile_at < wrap_at < table_at
-
-    def test_step_profile_height_is_proportional_to_target_intensity(self) -> None:
-        """AC1: bar height ∝ target intensity via the stepProfileRows helper.
-
-        % of FTP is the primary signal (the bounded 0–250 domain; a step
-        carrying both watts and % maps by its %). Explicit watts are the
-        fallback. Steps without any target render a neutral stub instead of
-        inventing a value, and heights normalize against the plan's peak
-        intensity.
-        """
-        rows = _rule_block(self._script(), "stepProfileRows(plan)")
-        assert rows, "stepProfileRows(plan) helper must exist"
-
-        # Reads the delivered payload only (AC2) ...
-        assert "plan.steps" in rows
-        assert "fetch" not in rows
-        # ... prefers % of FTP, with watts as the fallback ...
-        assert rows.index("target_power_pct") < rows.index("target_power_watts")
-        # ... normalizes each bar against the plan peak ...
-        assert "/ peak" in rows
-        # ... and stubs targetless steps without inventing a value.
-        assert "STEP_PROFILE_STUB_PCT" in rows
-
-    def test_step_profile_labels_render_target_and_cadence(self) -> None:
-        """AC1: the per-bar labels carry the target watts/% and cadence."""
-        profile = self._profile_block()
-        rows = _rule_block(self._script(), "stepProfileRows(plan)")
-
-        assert 'x-text="bar.target"' in profile
-        assert 'x-text="bar.cadence"' in profile
-
-        target = _rule_block(self._script(), "stepTargetText(step)")
-        assert target, "stepTargetText(step) helper must exist"
-        # Display vocabulary shaped by the retired server-side markdown
-        # renderer (#235): watts preferred, % of FTP alongside when both exist.
-        assert '" W ("' in target
-        assert '" W"' in target
-        assert '"%"' in target
-        # Cadence labels ride the rows helper (same payload, no new I/O).
-        assert "cadence_rpm" in rows
-        assert '" rpm"' in rows
-
-    # --- AC2: no new I/O, CSP untouched ------------------------------------------
-
-    def test_step_profile_introduces_no_new_io_or_transport(self) -> None:
-        """AC2: the profile derives from SSE payload state — no new transport.
-
-        The fetch surface of the component is pinned by
-        TestFloatingComposerContract (the known endpoint set); this pin
-        brings the profile helpers under the same no-transport posture.
-        """
-        script = self._script()
-        rules = (
-            _rule_block(script, "stepProfileRows(plan)"),
-            _rule_block(script, "stepTargetText(step)"),
-            _rule_block(script, "stepProfileLabel(plan)"),
-        )
-        assert all(rules), rules
-
-        for transport in ("fetch", "EventSource", "XMLHttpRequest"):
-            for block in rules:
-                assert transport not in block, transport
-
-    def test_step_profile_adds_no_inline_style_or_event_handlers(self) -> None:
-        """CSP (precedent #207): the profile is style-attribute and handler free.
-
-        Inline style attributes are blocked by style-src — bar geometry must
-        ride presentation attributes and classes. The visualization is
-        static: no Alpine event bindings inside the profile markup at all.
-        """
-        profile = self._profile_block()
-
-        assert 'style="' not in profile
-        # No event handlers anywhere in the profile markup (static SVG).
-        assert "@" not in profile
-
-    # --- AC3: accessible name + retained table ------------------------------------
-
-    def test_step_profile_carries_an_accessible_name(self) -> None:
-        """AC3: the profile block is one image with one summarizing name."""
-        profile = self._profile_block()
-
-        assert 'role="img"' in profile
-        assert ':aria-label="stepProfileLabel(plan)"' in profile
-        # The decorative bars are hidden from the accessibility tree; the
-        # block-level name is the single summary (never per-bar noise).
-        assert 'aria-hidden="true"' in profile
-
-    def test_step_profile_label_summarizes_the_workout(self) -> None:
-        """AC3: the aria-label summarizes steps, duration and peak target."""
-        label = _rule_block(self._script(), "stepProfileLabel(plan)")
-        assert label, "stepProfileLabel(plan) helper must exist"
-
-        assert '"Step profile: "' in label
-        assert "plan.steps.length" in label
-        assert "duration_minutes" in label
-        assert '" · peak "' in label
-        # An empty plan yields no name — the block hides anyway.
-        assert 'return ""' in label
-
-    def test_step_table_remains_the_accessible_alternative(self) -> None:
-        """AC3: the interval table stays inside the card; the SVG is additive."""
-        card = self._plan_card()
-
-        assert '<table class="interval-table"' in card
-        assert '<th scope="col">Interval</th>' in card
-        assert '<th scope="col">Cadence</th>' in card
-        # The approve/reject contract is untouched.
-        assert '@click="approvePlan()"' in card
-        assert '@click="rejectPlan()"' in card
-
-    # --- AC4: weekly-card zone chips ------------------------------------------------
 
     def test_week_card_renders_per_day_zone_chips(self) -> None:
         """AC4: every day row carries a per-day intensity zone chip."""
@@ -4569,15 +4189,9 @@ class TestSvgStepProfileContract:
 
     # --- styling contract ------------------------------------------------------------
 
-    def test_step_profile_and_zone_chips_are_styled_with_tokens(self) -> None:
-        """The new surfaces carry stylesheet rules (tokens only — hex guard)."""
+    def test_zone_chips_are_styled_with_tokens(self) -> None:
+        """The chips carry stylesheet rules (tokens only — hex guard)."""
         css = self._css()
-
-        profile = _rule_block(css, ".step-profile")
-        assert "display: flex" in profile
-
-        rect = _rule_block(css, ".step-profile-rect")
-        assert "var(--accent)" in rect
 
         chip = _rule_block(css, ".zone-chip")
         assert "text-transform: uppercase" in chip
@@ -4756,12 +4370,11 @@ class TestMessageBubbleGrammarContract:
 
     # --- AC5: structured cards keep rendering -------------------------------------
 
-    def test_all_six_structured_cards_still_render_in_the_loop(self) -> None:
-        """AC5: all six structured cards stay pinned inside the message loop."""
+    def test_all_five_structured_cards_still_render_in_the_loop(self) -> None:
+        """AC5: all five surviving structured cards stay pinned in the loop."""
         loop = self._message_loop()
 
         for pin in (
-            "plan && planMessageIndex === index",
             "weekPlan && weekMessageIndex === index",
             "periodizationPlan && periodizationMessageIndex === index",
             "debriefSummary && debriefSummaryMessageIndex === index",

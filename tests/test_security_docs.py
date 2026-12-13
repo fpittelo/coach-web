@@ -97,7 +97,7 @@ class TestC6C7ImplementedState:
         assert "AgentStreamRequest" in b10
         assert "approval gate" in b10
         assert "STRIDE review" in b10
-        assert "test_plan_approval.py" in b10
+        assert "test_week_api.py" in b10
 
 
 class TestCspPostureShipped:

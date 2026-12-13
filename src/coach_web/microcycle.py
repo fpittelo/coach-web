@@ -24,7 +24,7 @@ import json
 import logging
 import re
 from datetime import UTC, date, datetime
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 from sqlalchemy import CheckConstraint, Text, select
@@ -34,9 +34,21 @@ from sqlalchemy.orm import Mapped, mapped_column
 from coach_web.db import Base
 from coach_web.models import _validate_iso_week, validate_iso_date
 from coach_web.periodization import PeriodizationPhase
-from coach_web.plan_approval import ToolExecutor
 
 logger = logging.getLogger(__name__)
+
+
+class ToolExecutor(Protocol):
+    """Structural contract for the MCP hub used during weekly approval."""
+
+    async def execute_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+    ) -> str:
+        """Execute a tool and return its JSON string payload."""
+        ...
+
 
 DAY_NAMES: tuple[str, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 """ISO weekday names, Monday-first (``isocalendar().weekday - 1`` indexes)."""

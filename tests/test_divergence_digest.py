@@ -906,7 +906,6 @@ class TestDivergenceDigestScope:
 
         assert api_paths == {
             "/api/agent/stream",
-            "/api/plan/approve",
             "/api/week/approve",
             "/api/objectives",
             "/api/periodization/approve",

@@ -157,7 +157,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H 'Content-Type: application/
 1. Ask the agent to draft a weekly plan.
 2. Review the plan approval card and click **Approve**.
 
-- [ ] `POST /api/plan/approve` returns success.
+- [ ] `POST /api/week/approve` returns success (weekly batch).
 - [ ] The workouts appear on the Intervals.icu calendar (the durable plan record lives in the encrypted store — the GitHub commit leg is retired, MADR-0033/#443).
 - [ ] The approval is attributable to the owner (single whitelisted identity).
 
