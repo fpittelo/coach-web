@@ -217,6 +217,12 @@ else
     printf '%s\n' "${summary_block}"
 fi
 
+# Durable, publicly retrievable evidence: a workflow-command annotation lands on
+# the job's check run (Checks API), unlike the step summary which is only
+# rendered in the UI. Codes + verdict only — never the credential.
+printf '::notice title=%s::no token=%s (expected 401), wrong token=%s (expected 401), valid token=%s (expected 200) — %s\n' \
+    "coach-mcp bearer-auth live triple" "${missing}" "${wrong}" "${valid}" "${verdict}"
+
 if [[ "${verdict}" != "PASS" ]]; then
     exit 1
 fi

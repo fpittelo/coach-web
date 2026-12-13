@@ -129,6 +129,16 @@ class TestScriptContract:
         assert 'verdict="FAIL"' in script
         assert 'if [[ "${verdict}" != "PASS" ]]' in script
 
+    def test_evidence_annotation_is_title_coded_and_token_free(self, script: str) -> None:
+        """AC4: the annotation carries the title, the three codes and the verdict only."""
+        joined = script.replace("\\\n", " ")
+        annotation = next((line for line in joined.splitlines() if "::notice title=" in line), None)
+        assert annotation is not None, "a notice annotation carries the durable evidence"
+        assert SUMMARY_TITLE in annotation
+        assert "${missing}" in annotation and "${wrong}" in annotation and "${valid}" in annotation
+        assert "${verdict}" in annotation
+        assert "TOKEN" not in annotation
+
 
 class TestWorkflowWiring:
     """AC1: the Compose Lane Validation job runs the live probe."""
