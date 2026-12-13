@@ -1,9 +1,11 @@
 """Executable evidence for the auth-aware ``coach-mcp`` health probe (#467 C2/C5).
 
 AC6 asks for qa-lane triple evidence — missing token → ``401``, wrong token →
-``401``, valid token → authenticated success — without printing the token. No
-live lane can be driven from CI, so this test provides the equivalent at the
-probe level: it runs the EXACT healthcheck command shipped in ``compose.yaml``
+``401``, valid token → authenticated success — without printing the token. The
+live lane-level run now happens in CI (Compose Lane Validation,
+``scripts/ci_mcp_auth_triple.sh``, issue #500); this test stays the fast
+stub-level pin of the shipped healthcheck command: it runs the EXACT
+healthcheck command shipped in ``compose.yaml``
 against a stub HTTP server that enforces the same shared-bearer contract as
 ``fpittelo/coach/src/coach_mcp/auth.py`` (constant-time compare, ``401`` +
 ``WWW-Authenticate: Bearer`` otherwise).
