@@ -261,6 +261,33 @@ class TestCliSqliteErrorHandling:
         assert "Traceback" not in captured.out
 
 
+class TestCliSqlAlchemyErrorHandling:
+    """#376 — a SQLAlchemy failure on the purge path is a clean CLI failure.
+
+    An existing but unmigrated (schema-less) database passes the
+    missing-file guard and then makes the purge sweep's first SQLAlchemy
+    statement fail with ``OperationalError`` ("no such table") — the first
+    ``main()`` path that flows through SQLAlchemy instead of the stdlib
+    sqlite3 driver. The CLI must surface it as the pinned single-line
+    failure with a non-zero exit and no traceback.
+    """
+
+    def test_unmigrated_db_purge_reports_cleanly(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        unmigrated = tmp_path / "unmigrated.db"
+        unmigrated.write_bytes(b"")  # exists, but carries no schema
+        monkeypatch.setenv("COACH_DB_PATH", str(unmigrated))
+        from coach_web.maintenance import main
+
+        assert main(["purge-conversations"]) == 1
+        captured = capsys.readouterr()
+        assert "maintenance failed" in captured.err
+        assert len(captured.err.strip().splitlines()) == 1
+        assert "Traceback" not in captured.err
+        assert "Traceback" not in captured.out
+
+
 class TestBackupCapturesWalPages:
     """AC3 (N3) — the WAL checkpoint folds uncheckpointed pages into the artifact."""
 
