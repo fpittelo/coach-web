@@ -30,17 +30,17 @@
 |:---|:---|:---|
 | **App** | `APP_HOST`, `APP_PORT`, `CORS_ORIGINS`, `LOG_LEVEL`, `CACHE_TTL_SECONDS`, `AGENT_MAX_TOOL_ITERATIONS`, `DEBRIEF_NUDGE_FRESHNESS_HOURS` | uvicorn binding & app behaviour |
 | **Auth (OIDC)** | `AUTH_ENABLED`, `GOOGLE_OIDC_CLIENT_ID`, `GOOGLE_OIDC_CLIENT_SECRET`, `GOOGLE_OIDC_ISSUER`, `AUTH_WHITELIST_EMAILS`, `AUTH_SESSION_SECRET`, `AUTH_SESSION_TTL_SECONDS`, `AUTH_REDIRECT_URI` | opt-in; fail-closed boot when enabled but misconfigured |
-| **MCP sidecar** | `COACH_MCP_URL`, `COACH_MCP_IMAGE` | compose service discovery (`http://coach-mcp:8000/sse`); 2-container pod, MADR-0033/#443 |
+| **MCP sidecar** | `COACH_MCP_URL`, `COACH_MCP_IMAGE`, `COACH_MCP_AUTH_TOKEN`, `COACH_MCP_AUTH_REQUIRED` | compose service discovery (`http://coach-mcp:8000/sse`); 2-container pod, MADR-0033/#443; shared bearer token on both containers, MADR-0034 F1/#467 |
 | **OpenRouter** | `OPENROUTER_API_KEY`, `OPENROUTER_BASE_URL`, `OPENROUTER_MODEL`, `OPENROUTER_TIMEOUT_SECONDS` | coach agent LLM |
 | **coach-mcp** | `INTERVALS_API_KEY`, `INTERVALS_ATHLETE_ID`, `INTERVALS_BASE_URL`, `MCP_TRANSPORT`, `MCP_HOST`, `MCP_PORT` | sidecar-local |
 
-> **Direct calendar edits (#466, [MADR-0034](adr/0034-direct-conversational-calendar-writes.md)):** the agent may call exactly three single-event sidecar writes — `intervals_create_event`, `intervals_update_event`, `intervals_delete_event`. This changed **no** environment variable and **no** secret: the `coach-mcp` container env, the D4 `secretKeyRef` set (**exactly 5 secrets** since MADR-0027 Amendment 0006 / MADR-0033 C5) and `INTERVALS_API_KEY` isolation are unchanged. At runtime, `coach-web` enforces a 7-mutation budget per turn, a same-turn `intervals_get_event` verification for update/delete, a self `athlete_id="0"` pin and a `description`/`workout_doc` preservation guard, and writes metadata-only logs (tool name, structurally-safe event id, status, duration — never workout prose). The sidecar's own stderr audit still records redacted full arguments (R8, tracked in `fpittelo/coach#127`); the unauthenticated intra-pod MCP endpoint is tracked as F1 in #467.
+> **Direct calendar edits (#466, [MADR-0034](adr/0034-direct-conversational-calendar-writes.md)):** the agent may call exactly three single-event sidecar writes — `intervals_create_event`, `intervals_update_event`, `intervals_delete_event`. #466 itself changed **no** environment variable and **no** secret; the follow-up **F1 (#467)** then authenticated that channel: `COACH_MCP_AUTH_TOKEN` is interpolated into **both** containers from one per-lane variable, the D4 `secretKeyRef` set is now **6 unique objects / 7 per-container bindings**, and an empty qa/prod value is rejected by `scripts/e2e-preflight.sh` (an empty Cloud Run payload fails the revision via `COACH_MCP_AUTH_REQUIRED=true`). `INTERVALS_API_KEY` isolation is unchanged. At runtime, `coach-web` enforces a 7-mutation budget per turn, a same-turn `intervals_get_event` verification for update/delete, a self `athlete_id="0"` pin and a `description`/`workout_doc` preservation guard, and writes metadata-only logs (tool name, structurally-safe event id, status, duration — never workout prose). The sidecar's own stderr audit still records redacted full arguments (R8, tracked in `fpittelo/coach#127`); the unauthenticated intra-pod MCP endpoint is tracked as F1 in #467.
 
 ### Per-Lane Env Files (ADR-007, #109)
 
 - `.env.dev`, `.env.qa`, `.env.prod` — one per lane, created from the matching `*.example` template, **never a shared `.env`**; each is `chmod 600` and gitignored.
 - **Scoping mechanism:** the lane env file is passed to compose via `--env-file` and used for `${...}` **interpolation only** — no `env_file:` injects a whole file into any container. Each service's `environment:` map in `compose.yaml` names exactly the variables it needs, so a leaked lane file can do no more than the declared scope allows.
-- **Per-service secret scoping:** `coach-web` receives only `OPENROUTER_API_KEY`, `GOOGLE_OIDC_CLIENT_SECRET`, `AUTH_SESSION_SECRET`, `DATA_ENCRYPTION_KEY` (+ app config); `coach-mcp` only `INTERVALS_API_KEY` (+ MCP config).
+- **Per-service secret scoping:** `coach-web` receives only `OPENROUTER_API_KEY`, `GOOGLE_OIDC_CLIENT_SECRET`, `AUTH_SESSION_SECRET`, `DATA_ENCRYPTION_KEY`, `COACH_MCP_AUTH_TOKEN` (+ app config); `coach-mcp` only `INTERVALS_API_KEY` and the **same** `COACH_MCP_AUTH_TOKEN` (+ MCP config). The dev lane may leave the token empty (unauthenticated dev mode); qa/prod must carry a non-empty, high-entropy, lane-distinct value — `scripts/e2e-preflight.sh` enforces it via `scripts/preflight_auth_token_check.py` and never prints the value.
 - **Distinct `AUTH_SESSION_SECRET` per lane** — a dev/qa session token must not replay in prod.
 - `AUTH_ENABLED` is pinned by the lane compose file (`false` on dev/qa, `true` on prod) and is not read from the env file.
 - The prod lane additionally requires `COACH_WEB_IMAGE` (digest-pinned release image) and, because auth is enabled and fail-closed, the Google OIDC credentials.
@@ -594,10 +594,10 @@ gcloud iam service-accounts add-iam-policy-binding $SA_EMAIL \
   --role="roles/iam.workloadIdentityUser"
 
 # 4. Secret Manager shells (payload pinned europe-west6; per-secret IAM only)
-#    (5 shells since MADR-0027 Amendment 0006 / MADR-0033 C5 — the historical
-#    #315 bootstrap created a 6th shell, GITHUB_TOKEN, retired per the
-#    GITHUB_TOKEN retirement runbook below)
-for SECRET in OPENROUTER_API_KEY GOOGLE_OIDC_CLIENT_SECRET AUTH_SESSION_SECRET DATA_ENCRYPTION_KEY INTERVALS_API_KEY; do
+#    (6 shells: the 5 app secrets + COACH_MCP_AUTH_TOKEN per MADR-0034 F1 /
+#    #467 — the historical #315 bootstrap's GITHUB_TOKEN shell is retired per
+#    the GITHUB_TOKEN retirement runbook below)
+for SECRET in OPENROUTER_API_KEY GOOGLE_OIDC_CLIENT_SECRET AUTH_SESSION_SECRET DATA_ENCRYPTION_KEY COACH_MCP_AUTH_TOKEN INTERVALS_API_KEY; do
   gcloud secrets create "$SECRET" --project=$PROJECT_ID \
     --replication-policy=user-managed --locations=europe-west6
   gcloud secrets add-iam-policy-binding "$SECRET" \
@@ -625,14 +625,14 @@ RUNTIME_SA=coach-web-runtime@coach-web-509209.iam.gserviceaccount.com
 POOL=github-pool
 PROVIDER=github-oidc-provider
 
-# 1. Runtime SA — the service identity. ONLY the five per-secret accessor
+# 1. Runtime SA — the service identity. ONLY the six per-secret accessor
 #    bindings (no invoker, no IAP, no IAM-mutation roles: it is the service
 #    identity, NOT an invoker — unauthenticated access stays fail-closed at
-#    the IAP edge). Count amended 6 → 5 by Amendment 0006 (MADR-0033 C5).
+#    the IAP edge). Count 5 → 6 by MADR-0034 F1 / #467.
 gcloud iam service-accounts create coach-web-runtime \
   --project=$PROJECT_ID \
   --display-name="Coach Web runtime (service identity)"
-for SECRET in OPENROUTER_API_KEY GOOGLE_OIDC_CLIENT_SECRET AUTH_SESSION_SECRET DATA_ENCRYPTION_KEY INTERVALS_API_KEY; do
+for SECRET in OPENROUTER_API_KEY GOOGLE_OIDC_CLIENT_SECRET AUTH_SESSION_SECRET DATA_ENCRYPTION_KEY COACH_MCP_AUTH_TOKEN INTERVALS_API_KEY; do
   gcloud secrets add-iam-policy-binding "$SECRET" \
     --project=$PROJECT_ID \
     --member="serviceAccount:$RUNTIME_SA" \
@@ -649,7 +649,7 @@ gcloud iam service-accounts add-iam-policy-binding $RUNTIME_SA \
 # 3. Pre-flight metadata viewer — PER-SECRET (metadata only, values never
 #    accessed). Supersedes the project-level roles/secretmanager.viewer
 #    routing that was provisionally documented for #316:
-for SECRET in OPENROUTER_API_KEY GOOGLE_OIDC_CLIENT_SECRET AUTH_SESSION_SECRET DATA_ENCRYPTION_KEY INTERVALS_API_KEY; do
+for SECRET in OPENROUTER_API_KEY GOOGLE_OIDC_CLIENT_SECRET AUTH_SESSION_SECRET DATA_ENCRYPTION_KEY COACH_MCP_AUTH_TOKEN INTERVALS_API_KEY; do
   gcloud secrets add-iam-policy-binding "$SECRET" \
     --project=$PROJECT_ID \
     --member="serviceAccount:$DEPLOY_SA" \
@@ -662,7 +662,7 @@ gcloud projects remove-iam-policy-binding $PROJECT_ID \
 
 # 4. Least-privilege hygiene — the deployer no longer reads secret PAYLOADS
 #    (the #315 accessor grants are superseded by the runtime SA's):
-for SECRET in OPENROUTER_API_KEY GOOGLE_OIDC_CLIENT_SECRET AUTH_SESSION_SECRET DATA_ENCRYPTION_KEY INTERVALS_API_KEY; do
+for SECRET in OPENROUTER_API_KEY GOOGLE_OIDC_CLIENT_SECRET AUTH_SESSION_SECRET DATA_ENCRYPTION_KEY COACH_MCP_AUTH_TOKEN INTERVALS_API_KEY; do
   gcloud secrets remove-iam-policy-binding "$SECRET" \
     --project=$PROJECT_ID \
     --member="serviceAccount:$DEPLOY_SA" \
@@ -690,7 +690,7 @@ Delta notes:
 - **The runtime SA has NO invoker/IAP roles:** it is the service identity, not an invoker. Invocation rights stay with the IAP service agent (`roles/run.invoker`), and platform-edge access stays with the PO account + the deploy SA (smoke identity, `roles/iap.httpsResourceAccessor`).
 - **Deployer keeps:** `roles/run.admin` (**project-level at Amendment 0001; re-scoped to resource-level on the coach-web service by Amendment 0002 — see the dedicated section below**), `roles/serviceusage.serviceUsageConsumer`, self-`roles/iam.serviceAccountUser`, self-`roles/iam.serviceAccountOpenIdTokenCreator` (delta 6 — smoke ID-token minting via the direct IAM Credentials API), repo-scoped `roles/iam.workloadIdentityUser`, `roles/iap.admin`, service-scoped `roles/iap.httpsResourceAccessor` (deploy-SA smoke identity) — and, after the deltas, per-secret `roles/secretmanager.viewer` (metadata) instead of payload access.
 - **Delta 6 (smoke ID-token minting — PO-executed 2026-11-15):** a keyless WIF session cannot use `gcloud auth print-identity-token --audiences` (that flag requires classic SA-key credentials — live failure on deploy attempt #5); gcloud's `--impersonate-service-account` path is no alternative either — it first drives `generateAccessToken`, i.e. the broader `roles/iam.serviceAccountTokenCreator` (live PERMISSION_DENIED on deploy attempt #7), which the least-privilege self-grant deliberately excludes (cyber C1). The smoke step therefore calls the IAM Credentials API `generateIdToken` method directly, which requires exactly `getOpenIdToken` = `roles/iam.serviceAccountOpenIdTokenCreator` on the target SA — the self-grant bounds the minting power to the deploy identity itself. (Both roles were added during the delta; the broad tokenCreator was then removed — the end state is the narrow role only.)
-- **Verification:** the runtime SA holds no project-level roles; its only grants are the five per-secret `secretAccessor` bindings (`gcloud secrets get-iam-policy <SECRET>` shows exactly `secretAccessor` for the runtime SA + `viewer` for the deployer; count amended 6 → 5 by Amendment 0006 / MADR-0033 C5 — the GITHUB_TOKEN bindings are removed by the retirement runbook below).
+- **Verification:** the runtime SA holds no project-level roles; its only grants are the six per-secret `secretAccessor` bindings (`gcloud secrets get-iam-policy <SECRET>` shows exactly `secretAccessor` for the runtime SA + `viewer` for the deployer; count 5 → 6 by MADR-0034 F1 / #467; the retired GITHUB_TOKEN bindings are removed by the GITHUB_TOKEN retirement runbook below).
 
 ### One-time bootstrap — Amendment 0002 deltas (deploy-SA least-privilege, #390 — @devops-executed 2026-11-21)
 
@@ -877,7 +877,7 @@ Live bootstrap read-back (2026-11-22): the bucket metadata, the exact two-bindin
 
 ### PO secret fill (one-time, after bootstrap)
 
-The 5 secrets are empty shells (0 versions). Fill each exactly once — values are never echoed and never committed:
+The 6 secrets are empty shells (0 versions). Fill each exactly once — values are never echoed and never committed:
 
 ```bash
 # interactive stdin — value never lands in shell history or logs
@@ -885,10 +885,12 @@ gcloud secrets versions add OPENROUTER_API_KEY --data-file=-
 # (paste the value, then Ctrl-D)
 ```
 
-Repeat for `GOOGLE_OIDC_CLIENT_SECRET`, `AUTH_SESSION_SECRET`, `DATA_ENCRYPTION_KEY`, `INTERVALS_API_KEY` (console alternative: Secret Manager → secret → **Add new version**). Verify presence only:
+Repeat for `GOOGLE_OIDC_CLIENT_SECRET`, `AUTH_SESSION_SECRET`, `DATA_ENCRYPTION_KEY`, `INTERVALS_API_KEY`, and `COACH_MCP_AUTH_TOKEN` (console alternative: Secret Manager → secret → **Add new version**). `COACH_MCP_AUTH_TOKEN` is the shared internal MCP bearer token (MADR-0034 F1/#467): generate it with `openssl rand -hex 32`, and NOTHING may ever be printed — an enabled-but-empty version fails the Cloud Run revision at boot (`COACH_MCP_AUTH_REQUIRED=true`), it does not degrade to unauthenticated.
+
+Verify presence only:
 
 ```bash
-for SECRET in OPENROUTER_API_KEY GOOGLE_OIDC_CLIENT_SECRET AUTH_SESSION_SECRET DATA_ENCRYPTION_KEY INTERVALS_API_KEY; do
+for SECRET in OPENROUTER_API_KEY GOOGLE_OIDC_CLIENT_SECRET AUTH_SESSION_SECRET DATA_ENCRYPTION_KEY COACH_MCP_AUTH_TOKEN INTERVALS_API_KEY; do
   gcloud secrets versions list "$SECRET"   # version 1 enabled — value is never displayed
 done
 ```
@@ -1031,7 +1033,7 @@ Deployed-pod contract (Cloud Run v2, 2 containers sharing one localhost namespac
 - **coach-web** (ingress container): the CI-built GHCR digest, non-root UID 10001 (baked in the image), binds `$PORT` (8080) via `APP_PORT`; `FORWARDED_ALLOW_IPS=*` (the GFE/IAP front end is the only ingress path — the baked Dockerfile default stays `127.0.0.1,::1` for the local lanes, #112/#316 AC2); the leftmost `X-Forwarded-For` value is never used for authorization or rate-limiting decisions (a client-supplied XFF entry is attacker-controlled — the IAP-authenticated edge is the only trust boundary); `TRUSTED_HOSTS` pinned to the exact two served hostnames (`["<service-hash>.a.run.app","<service>-<project-number>.<region>.run.app"]` — the primary hash form AND the deterministic project-number form, both served URL families enumerated explicitly, no wildcard, #406 ruling; the wildcard is only the bootstrap render fallback before the service exists and is replaced by the first-deploy sync); `CORS_ORIGINS` carries both origins and `AUTH_REDIRECT_URI` is pinned to the primary hash-form origin (canonical OIDC callback, #406) (auto-synced after a first deploy — the URL is knowable only once the service exists); `AUTH_ENABLED=true`, `AUTH_WHITELIST_EMAILS='["frederic.pitteloud@gmail.com"]'`; startup probe `GET /healthz` (cold-start-tolerant `initialDelaySeconds`) — the platform probe sends a **non-public Host** (not `*.run.app`), so the app middleware exempts exactly `/healthz` and `/health` from trusted-host validation (probe-only, #316); host validation remains fail-closed on every other route; note the exemption exposes version/uptime on `/health{,z}` to any in-pod caller (low-value fingerprint, cyber N1 #387).
 - **Request timeout 3600 s** (service `timeoutSeconds`; the Cloud Run default 300 s would cut long agent SSE streams). **Bound:** a single chat turn — one request including its full SSE agent stream — must complete within 3600 s; turns beyond that bound are cut by the platform.
 - **coach-mcp**: `ghcr.io/fpittelo/coach:prod` resolved to its current digest; `localhost:8000/sse`; **startup TCP socket probe only** (never HTTP against the SSE stream).
-- **Secret wiring (per-secret scoping, Amendment 0001; 5 secrets since Amendment 0006 / MADR-0033 C5):** coach-web → `OPENROUTER_API_KEY`, `GOOGLE_OIDC_CLIENT_SECRET`, `AUTH_SESSION_SECRET`, `DATA_ENCRYPTION_KEY`; coach-mcp → `INTERVALS_API_KEY` only. The former `GITHUB_TOKEN` secretKeyRef (github-mcp container) was removed with the sidecar — the credential itself is retired by the runbook below. All references resolve at instance start (`latest`); the runtime identity is the dedicated `coach-web-runtime` SA (Amendment 0001 split — only the five per-secret `secretAccessor` bindings, no invoker/IAP roles; the deploy step sets it via `serviceAccountName` in the service YAML).
+- **Secret wiring (per-secret scoping, Amendment 0001; 6 unique secrets / 7 per-container bindings since MADR-0034 F1 / #467):** coach-web → `OPENROUTER_API_KEY`, `GOOGLE_OIDC_CLIENT_SECRET`, `AUTH_SESSION_SECRET`, `DATA_ENCRYPTION_KEY`, `COACH_MCP_AUTH_TOKEN`; coach-mcp → `INTERVALS_API_KEY` + the **same** `COACH_MCP_AUTH_TOKEN` object (same `secretKeyRef`; the D4 guard asserts exact equality on that map). `coach-web` also pins `COACH_MCP_AUTH_REQUIRED=true` so an enabled-but-empty token payload fails the revision instead of serving the MCP channel unauthenticated — no secret-payload access is needed by the deployer. The former `GITHUB_TOKEN` secretKeyRef (github-mcp container) was removed with the sidecar — the credential itself is retired by the runbook below. All references resolve at instance start (`latest`); the runtime identity is the dedicated `coach-web-runtime` SA (Amendment 0001 split — only the six per-secret `secretAccessor` bindings, no invoker/IAP roles; the deploy step sets it via `serviceAccountName` in the service YAML).
 - **Persistence (MADR-0027 D3, amended by Amendment 0004 / MADR-0032 — implemented in #417):** in-memory tmpfs volume at `/data` (`emptyDir: medium: Memory` — SQLite WAL runs locally, never on `gcsfuse`; earlier references to "MADR-0021" were a numbering typo — 0021 is the portfolio agent-roster ADR). Durability comes from the snapshot layer, not the volume: the container entrypoint runs `python -m coach_web.snapshot boot-restore` BEFORE `alembic upgrade head`, so `/data/coach.db` either starts empty on a confirmed object `404` (generation 0) or is rehydrated from the live encrypted object; committed writes are checkpointed every 60 s and flushed on `SIGTERM`. The store is a dedicated regional `EUROPE-WEST6` GCS bucket (`COACH_SNAPSHOT_BUCKET=coach-web-509209-snapshots`, `COACH_SNAPSHOT_OBJECT=snapshots/coach.db.fernet`, `COACH_SNAPSHOT_DEBOUNCE_SECONDS=60`) with `UBLA=enabled`, `PAP=enforced`, Versioning `numNewerVersions=2` + `daysSinceNoncurrentTime=7` + 7-day Soft Delete, fail-closed anti-clobber restore, bucket-scoped 3-permission custom runtime role `{storage.objects.create,delete,get}` and 2-permission deployer reader `{storage.buckets.get,getIamPolicy}` + project-level 1-permission `coachWebProjectIamViewer` (`resourcemanager.projects.getIamPolicy`). `COACH_SNAPSHOT_BUCKET` is empty outside Cloud Run, so the local lanes are unchanged. `minInstances=0`, `maxInstances=1`, region `europe-west6` everywhere.
 
 Smoke checks executed by the workflow (IAP-aware — no PO browser needed; full 401/403 matrix stays in #317):
