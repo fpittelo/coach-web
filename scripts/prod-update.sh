@@ -12,7 +12,7 @@
 #   2. C8 pause check: 12 consecutive failures stop the hammering early;
 #   3. resolve ghcr.io/fpittelo/coach-web:prod and validate the digest (C2);
 #   4. no-op when it equals the digest already pinned in .env.prod (step 3) —
-#      and, even then, the #345 per-tick lane check verifies the exact 3/3 set
+#      and, even then, the #345 per-tick lane check verifies the exact 2/2 set
 #      and makes ONE bounded self-heal with the idempotent project-scoped
 #      `up -d` (no pull) when a service is missing or unhealthy; an unrecovered
 #      lane is recorded outcome=degraded, never success;
@@ -28,7 +28,7 @@
 #      non-empty and larger than the source, mode 600, last 4 kept;
 #   8. C4 atomic .env.prod rewrite (owner/mode 600 before and after, previous
 #      digest retained in .env.prod.prev) — only once the image is local;
-#   9. recreate, then gate on 3/3 healthy <= 120 s AND /healthz reporting the
+#   9. recreate, then gate on 2/2 healthy <= 120 s AND /healthz reporting the
 #      release tag; on any failure after the rewrite the previous digest is
 #      restored and the previous image is brought back, exit non-zero (step 8).
 #
@@ -254,7 +254,7 @@ prune_snapshots() {
     done <<< "${victims}"
 }
 
-# Step 8 gate: 3/3 healthy AND /healthz on the release version, within the window.
+# Step 8 gate: 2/2 healthy AND /healthz on the release version, within the window.
 wait_for_gate() {
     local tag="$1"
     local ps_json="${WORK_DIR}/ps.json"
@@ -276,7 +276,7 @@ wait_for_gate() {
     return 1
 }
 
-# #345: bounded wait for the exact 3/3 set, WITHOUT the /healthz version check —
+# #345: bounded wait for the exact 2/2 set, WITHOUT the /healthz version check —
 # the no-change tick has no release tag to compare. Reuses the gate window so the
 # self-heal can never sit in an unbounded loop.
 wait_for_lane_healthy() {
@@ -291,15 +291,15 @@ wait_for_lane_healthy() {
         fi
         sleep 2
     done
-    error "lane still not 3/3 healthy after ${GATE_TIMEOUT_SECONDS}s: ${verdict:-no verdict}"
+    error "lane still not 2/2 healthy ({coach-web, coach-mcp}) after ${GATE_TIMEOUT_SECONDS}s: ${verdict:-no verdict}"
     return 1
 }
 
 # #345: the per-tick lane health check and its bounded self-heal. During the
-# v0.14.0 incident a sidecar disappeared AFTER the swap gate had passed 3/3 and
+# v0.14.0 incident a sidecar disappeared AFTER the swap gate had passed and
 # the no-change ticks recorded success without ever looking at the lane, so the
-# lane served 2/3 for ~20 minutes unnoticed. This runs on every no-change tick:
-# it verifies the exact 3/3 set and, when the set is incomplete or a service is
+# lane served an incomplete set for ~20 minutes unnoticed. This runs on every no-change tick:
+# it verifies the exact 2/2 set and, when the set is incomplete or a service is
 # unhealthy, makes ONE self-heal attempt with the idempotent, project-scoped
 # `up -d`. The caller holds the shared lock (C3), the heal recreates only what is
 # missing and NEVER pulls an image, and `up -d` on a complete healthy lane is a
@@ -315,7 +315,7 @@ check_and_heal_lane() {
         record success "" healthy
         return 0
     fi
-    error "the prod lane is not 3/3 healthy (${verdict:-dc ps failed}) — attempting one self-heal with 'up -d --remove-orphans' (no image pull)"
+    error "the prod lane is not 2/2 healthy (${verdict:-dc ps failed}) — attempting one self-heal with 'up -d --remove-orphans' (no image pull)"
     if ! dc up -d --remove-orphans; then
         error "LANE DEGRADED: the self-heal 'up -d' failed — the lane needs human eyes"
         error "  inspect: cat ${STATE_FILE}"
@@ -328,7 +328,7 @@ check_and_heal_lane() {
         record success "" recovered
         return 0
     fi
-    error "LANE DEGRADED: still not 3/3 healthy after the self-heal and ${GATE_TIMEOUT_SECONDS}s — the lane needs human eyes"
+    error "LANE DEGRADED: still not 2/2 healthy ({coach-web, coach-mcp}) after the self-heal and ${GATE_TIMEOUT_SECONDS}s — the lane needs human eyes"
     error "  inspect: cat ${STATE_FILE}"
     error "  fix:     docker compose -p ${COMPOSE_PROJECT} -f compose.yaml -f compose.prod.yml --env-file ${ENV_FILE} up -d"
     record degraded "" degraded
