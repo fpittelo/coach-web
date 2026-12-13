@@ -15,11 +15,11 @@ reset is a pure client-side operation: nothing transmitted, nothing persisted.
 
 Issue #79 supersedes the SSE transport: EventSource cannot POST, so the
 component streams via fetch + ReadableStream against POST /api/agent/stream
-with a {message, history} body. Message and history content never appear in
-a URL or query string (access-log privacy, Swiss nLPD), and the client
-replays the last ≤ 10 transcript messages as history, excluding the
-in-flight assistant turn. The per-handler stale-event guards from #80 carry
-over unchanged.
+with a {message} body. Message content never appears in a URL or query
+string (access-log privacy, Swiss nLPD). Issue #380 retires the legacy
+client-side ≤ 10-message history replay: the server owns the memory window
+(#349/MADR-0025) and the request body no longer carries a history field.
+The per-handler stale-event guards from #80 carry over unchanged.
 
 The #79 review remediation adds TestSseParserContract: source-level
 assertions pinning the three SSE parser correctness properties the PR
@@ -207,9 +207,9 @@ chips between messages whose client receipt dates differ. The architect
 decision is binding: NO chat component library — the vendored CSP-hardened
 stack is retained, bubbles are pure CSS + markup restructuring. nLPD
 posture: receipt timestamps are client-side only — stamped from the client
-clock into in-memory message state at push time, stripped from the history
-replay (the wire contract stays {role, content} pairs), never persisted
-and never transmitted. Markdown rendering (renderMarkdown + DOMPurify) is
+clock into in-memory message state at push time, never persisted and never
+transmitted (the history replay that once carried them is retired in
+#380). Markdown rendering (renderMarkdown + DOMPurify) is
 untouched; user messages stay x-text-only (ADR-006 §9, STRIDE #87); all
 six structured cards keep rendering beneath/inside the assistant bubble
 per the #82 single-active-card rule.
@@ -624,34 +624,35 @@ class TestSwissMinimalistContract:
         assert "/api/plan/approve" in script
         assert "plan_proposal" in script
 
-    def test_stream_payload_carries_message_and_history_in_body(self) -> None:
-        """Message and history travel in the POST body — never in a URL (AC4).
+    def test_stream_payload_carries_message_and_briefing_in_body(self) -> None:
+        """Message and briefing travel in the POST body — never in a URL (AC4).
 
-        Rewritten by #262: the body gains the client-derived briefing flag
-        (R3 — a boolean, never message content); message and history still
-        travel in the body only.
+        Rewritten by #380: the inert client-side ``history`` replay is retired
+        on the client too (the server dropped it in #349/MADR-0025), so the
+        body carries only the message and the client-derived briefing flag.
         """
         script = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
 
         assert "message: message," in script
-        assert "history: history," in script
         assert "briefing: requestBriefing," in script
+        assert "history: history," not in script
+        assert "const history" not in script
         # Regression guards for the access-log privacy leak (#79): the stream
         # URL is bare and no query-string encoding helper remains.
         assert "/api/agent/stream?" not in script
         assert "encodeURIComponent" not in script
 
-    def test_history_replay_caps_at_ten_excluding_in_flight_turn(self) -> None:
-        """History replays the prior turns only, capped at the last 10 (#79)."""
+    def test_stream_no_longer_replays_client_history(self) -> None:
+        """The retired ≤10 replay artifact is gone; the placeholder stays (#380)."""
         script = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
 
-        # Prior turns only: the just-submitted user message travels as
-        # `message` (never duplicated in history), and the snapshot is taken
-        # before the in-flight assistant placeholder is pushed.
-        assert "this.messages.slice(0, -1).slice(-10)" in script
-        history_at = script.index("this.messages.slice(0, -1).slice(-10)")
-        placeholder_at = script.index('this.messages.push({ role: "assistant", content: "" })')
-        assert history_at < placeholder_at
+        # #380: the client no longer snapshots/trims a history array — the
+        # server owns the memory window (#349, MADR-0025).
+        assert "this.messages.slice(0, -1).slice(-10)" not in script
+        assert "stripReceipt" not in script
+        # The in-flight assistant placeholder still anchors the streaming
+        # message index (the #79/#84 stream contract is unchanged).
+        assert 'this.messages.push({ role: "assistant", content: "" })' in script
 
     def test_application_script_renders_plan_fields(self) -> None:
         """The plan card surfaces date, title, watts, duration and intervals."""
@@ -4684,15 +4685,16 @@ class TestMessageBubbleGrammarContract:
         assert "stampReceipt(" in _rule_block(script, "startStream(message)")
         assert "this.stampReceipt(" not in script
 
-    def test_history_replay_strips_receipts_before_transmission(self) -> None:
-        """AC2/nLPD: the history replay transmits {role, content} pairs only."""
+    def test_receipts_are_never_serialized_after_history_retirement(self) -> None:
+        """AC2/nLPD: no receipt-bearing transcript array reaches the wire (#380)."""
         script = self._script()
 
-        # The #79 snapshot expression is preserved and every replayed entry
-        # is mapped through the receipt-stripping helper before the POST.
-        assert "this.messages.slice(0, -1).slice(-10).map(stripReceipt)" in script
-        strip = _rule_block(script, "stripReceipt(message)")
-        assert "{ role: message.role, content: message.content }" in strip
+        # #380 retires the client history replay entirely: neither the ≤10
+        # snapshot nor its receipt-stripping helper survives, so a client
+        # timestamp can never be serialized into a request body.
+        assert "stripReceipt" not in script
+        assert "this.messages.slice(0, -1).slice(-10)" not in script
+        assert "history: history," not in script
 
     def test_receipt_helpers_touch_no_storage_and_no_network(self) -> None:
         """AC2/nLPD: the receipt/divider helpers are pure client formatters."""
@@ -4700,7 +4702,6 @@ class TestMessageBubbleGrammarContract:
 
         for signature in (
             "stampReceipt(message)",
-            "stripReceipt(message)",
             "receiptTime(message)",
             "dateDividerLabel(index)",
         ):

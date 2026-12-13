@@ -5,9 +5,9 @@
  * approved plans to POST /api/plan/approve. The transcript is SERVER-OWNED
  * since #349 (MADR-0025): the server persists every turn, rehydrates the
  * active thread on load (GET /api/conversation) and owns the memory window.
- * The legacy client-side ≤ 10-message history replay no longer feeds the
- * prompt (the field is deleted from the request model and never read; the
- * tolerated client copy is inert), and the server assembles the memory
+ * The legacy client-side ≤ 10-message history replay is retired on both
+ * sides (#349/#380): the request model deletes the field and never reads
+ * it, and the client no longer sends it — the server assembles the memory
  * window instead. Message content still only ever travels in a POST body —
  * never in a URL or query string (#79, Swiss nLPD). The rehydrate is a PAGE
  * OPT-IN: only the authenticated `/` variant carries
@@ -169,9 +169,8 @@
  * stamped with a client-clock receipt at push time (stampReceipt); the
  * receipt drives the bubble timestamp and the centered date dividers
  * between messages whose receipt days differ (dateDividerLabel). The
- * stamps are CLIENT-SIDE ONLY (nLPD AC2): in-memory state, stripped from
- * the history replay by stripReceipt (the wire contract stays {role,
- * content} pairs), never persisted, never transmitted. No chat component
+ * stamps are CLIENT-SIDE ONLY (nLPD AC2): in-memory state, never
+ * persisted, never transmitted. No chat component
  * library — pure CSS + markup restructuring over the vendored stack.
  *
  * Quick-reply pills (#281, MADR-0011): the terminal done event may carry
@@ -373,18 +372,14 @@ function stripMarkdown(text) {
     .trim();
 }
 
-// Receipt timestamp helpers (#279): client-side only (nLPD AC2).
+// Receipt timestamp helper (#279): client-side only (nLPD AC2).
 // stampReceipt records the client clock at push time into the in-memory
-// message; stripReceipt rebuilds the {role, content} wire shape for the
-// history replay so the timestamp is never transmitted. Nothing is
-// persisted — the transcript stays ephemeral client state.
+// message; nothing is persisted or transmitted — the transcript stays
+// ephemeral client state (#380 retired the history replay that once
+// carried it).
 function stampReceipt(message) {
   message.receipt = Date.now();
   return message;
-}
-
-function stripReceipt(message) {
-  return { role: message.role, content: message.content };
 }
 
 // Rehydrate mapping (#351 AC1): the server's GET /api/conversation payload is
@@ -1346,7 +1341,7 @@ function coachApp() {
       // driving the conversation explicitly.
       this.quickRateDiscuss = false;
       // Receipt stamp (#279 AC2): client clock at push time — in-memory
-      // only, stripped from the history replay (never transmitted).
+      // only, never transmitted.
       this.messages.push(stampReceipt({ role: "user", content: message }));
       this.input = "";
       this.startStream(message);
@@ -1441,21 +1436,13 @@ function coachApp() {
         this.markBriefingShown();
       }
 
-      // History replay (#79): the conversation is client-owned. Snapshot the
-      // PRIOR turns before pushing the in-flight assistant placeholder — the
-      // just-submitted user message travels as `message` (never duplicated in
-      // history) and the empty placeholder is never replayed. The server
-      // caps history at 10 entries; mirror the cap here so oversized
-      // transcripts are trimmed client-side first. Receipt stamps (#279
-      // AC2) are stripped: the wire contract stays {role, content} pairs —
-      // client-side timestamps are never transmitted (nLPD).
-      const history = this.messages.slice(0, -1).slice(-10).map(stripReceipt);
-
+      // The client no longer replays history (#380): the server owns the
+      // memory window (#349/MADR-0025), so only the in-flight assistant
+      // placeholder is pushed before the stream starts.
       this.messages.push({ role: "assistant", content: "" });
       const index = this.messages.length - 1;
-      // Receipt stamp (#279 AC2): client clock at push time, recorded after
-      // the history snapshot — the placeholder is never replayed and the
-      // stamp never travels.
+      // Receipt stamp (#279 AC2): client clock at push time — in-memory
+      // only, never transmitted.
       stampReceipt(this.messages[index]);
 
       const controller = new AbortController();
@@ -1470,7 +1457,6 @@ function coachApp() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           message: message,
-          history: history,
           briefing: requestBriefing,
         }),
         signal: controller.signal,
