@@ -36,6 +36,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from cryptography.fernet import Fernet, InvalidToken
+from sqlalchemy.exc import SQLAlchemyError
 
 from coach_web.config import Settings, get_settings
 from coach_web.conversation import PurgeCounts, purge_expired
@@ -289,6 +290,15 @@ def main(argv: list[str] | None = None) -> int:
         # Clean single-line failure — no traceback, no key material (nLPD;
         # redaction pinned by tests/test_maintenance.py, #301 SEC-296-06).
         print(f"maintenance failed: {exc}", file=sys.stderr)
+        return 1
+    except SQLAlchemyError as exc:
+        # The purge sweep is the first main() path through SQLAlchemy (#376):
+        # an unmigrated/foreign DB raises OperationalError. Statement errors
+        # render multi-line ("[SQL: …]" / "[parameters: …]" detail) — flatten
+        # to the pinned single-line failure shape (test:
+        # TestCliSqlAlchemyErrorHandling). No content/key can appear: the only
+        # bind params on this path are the cutoff timestamps.
+        print(f"maintenance failed: {' '.join(str(exc).splitlines())}", file=sys.stderr)
         return 1
     return 0
 
