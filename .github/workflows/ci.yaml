@@ -92,6 +92,18 @@ jobs:
       - name: Check coach-mcp sidecar pin drift (#275)
         run: ./scripts/check_sidecar_drift.sh
 
+      # Live AC6 evidence for #467 (MADR-0034 F1) — issue #500, PO decision
+      # 2026-12-13 (Option B): the qa lane is the only environment where the
+      # pod-internal coach-mcp endpoint is directly probeable (Cloud Run's
+      # sidecar is instance-local with no exec path). Starts the sidecar with an
+      # EPHEMERAL runner credential and asserts no token -> 401, wrong token ->
+      # 401, valid token -> 200, inside the pod network namespace. The step
+      # summary carries the three status codes only; the credential never
+      # reaches the log, the summary or the repository, and the job fails closed
+      # on any deviation (scripts/ci_mcp_auth_triple.sh, torn down on exit).
+      - name: Live coach-mcp bearer-auth triple probe (#500, #467 AC6)
+        run: bash scripts/ci_mcp_auth_triple.sh
+
   secret-scan:
     name: Secret Scanning (gitleaks)
     runs-on: ubuntu-latest
