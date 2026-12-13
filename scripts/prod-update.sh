@@ -453,7 +453,7 @@ do_update() {
 
 # Manual rollback (C3: takes the same shared lock as the timer and the preflight;
 # documented in docs/admin_guide.md). Converges onto the digest retained in
-# .env.prod.prev — no pull, the previous image is already local.
+# .env.prod.prev; image-only, lock-held — dc up -d (default pull_policy: missing) restores it from the registry only if pruned locally.
 do_rollback() {
     local out=""
     if ! out="$(python3 "${UPDATER}" rewrite --env-file "${ENV_FILE}" --from-prev 2>&1)"; then
