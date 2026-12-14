@@ -188,6 +188,21 @@ class DaySlot(BaseModel):
             raise ValueError(f"zones are capped at {MAX_ZONE_LENGTH} characters")
         return stripped
 
+    @model_validator(mode="after")
+    def _require_explicit_watts_for_structured_steps(self) -> "DaySlot":
+        """Structured non-rest steps must carry explicit watts (HOME Rule #6).
+
+        The shared ``WorkoutStep`` model still permits percent targets for
+        other flows; the weekly ERG contract is enforced here so a structured
+        day can never emit ``%`` DSL. Rest days keep their lightweight NOTE
+        behavior and ignore any stray steps.
+        """
+        if not self.rest_day:
+            for step in self.steps:
+                if step.target_power_watts is None:
+                    raise ValueError("structured day steps must carry explicit target_power_watts")
+        return self
+
 
 class WeeklyPlanDraft(BaseModel):
     """A 7-day microcycle awaiting approval (#165 sketch).

@@ -471,6 +471,20 @@ class TestBuildBatchEventDraft:
         with pytest.raises(ValidationError):
             DaySlot.model_validate(_raw_day(1, steps=steps))
 
+    def test_structured_day_rejects_percent_only_steps(self) -> None:
+        """A non-rest structured day cannot carry percent-only ERG steps (#469 AC1)."""
+        steps = [{"label": "Threshold", "duration_minutes": 45, "target_power_pct": 98}]
+
+        with pytest.raises(ValidationError):
+            DaySlot.model_validate(_raw_day(1, steps=steps))
+
+    def test_structured_day_rejects_targetless_steps(self) -> None:
+        """A non-rest structured day cannot carry a step without explicit watts."""
+        steps = [{"label": "Free ride", "duration_minutes": 30}]
+
+        with pytest.raises(ValidationError):
+            DaySlot.model_validate(_raw_day(1, steps=steps))
+
 
 # ---------------------------------------------------------------------------
 # Two-phase batch week writes (D1, #225)
