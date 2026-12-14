@@ -2729,6 +2729,78 @@ class TestMetadataOnlyWriteLogging:
         assert all("read allow-list" not in message for message in warnings)
 
 
+class TestCoreCoachingMethodologyPrompt:
+    """DEFAULT_SYSTEM_PROMPT embeds the immutable coaching methodology (#438)."""
+
+    def test_home_rule_6_forbids_percent_ftp_in_athlete_prose(self) -> None:
+        """HOME Rule #6 bans % FTP in athlete-facing prose."""
+        prompt = DEFAULT_SYSTEM_PROMPT
+
+        assert "HOME Rule #6" in prompt
+        assert "Never prescribe `% FTP`" in prompt
+        assert "athlete-facing" in prompt
+
+    def test_home_rule_6_requires_four_phase_explicit_watts(self) -> None:
+        """Wattage is explicit (nearest 5 W) across all four phases."""
+        prompt = DEFAULT_SYSTEM_PROMPT.lower()
+
+        assert "nearest 5 w" in prompt
+        for phase in ("warm-up", "work intervals", "recovery intervals", "cool-down"):
+            assert phase in prompt, phase
+        assert "reps" in prompt
+        assert "watts" in prompt
+
+    def test_ftp_is_dynamically_grounded(self) -> None:
+        """FTP is grounded from live tools or the established session baseline."""
+        prompt = DEFAULT_SYSTEM_PROMPT
+
+        assert "intervals_get_sport_settings" in prompt
+        assert "intervals_get_athlete_profile" in prompt
+        assert "session baseline" in prompt
+
+    def test_zwift_and_kettlebell_are_complementary(self) -> None:
+        """Cycling and Kettlebell strength are complementary, not stacked."""
+        prompt = DEFAULT_SYSTEM_PROMPT.lower()
+
+        for phrase in (
+            "zwift",
+            "kettlebell",
+            "complementary",
+            "leg-fatiguing",
+            "immediately before",
+            "threshold",
+            "vo2max",
+            "races",
+        ):
+            assert phrase in prompt, phrase
+
+    def test_layman_ctl_atl_tsb_hrv_framing(self) -> None:
+        """Physiology metrics are framed in concise athlete-friendly terms."""
+        prompt = DEFAULT_SYSTEM_PROMPT
+        lowered = prompt.lower()
+
+        for metric in ("CTL", "ATL", "TSB", "HRV"):
+            assert metric in prompt, metric
+        for phrase in ("aerobic engine", "fatigue", "freshness", "recovery dashboard"):
+            assert phrase in lowered, phrase
+
+    def test_no_hardcoded_weekday_rest_mandates(self) -> None:
+        """Mutable schedule habits stay in editable agent_settings (AC2)."""
+        prompt = DEFAULT_SYSTEM_PROMPT.lower()
+
+        for weekday in (
+            "monday",
+            "tuesday",
+            "wednesday",
+            "thursday",
+            "friday",
+            "saturday",
+            "sunday",
+        ):
+            assert weekday not in prompt, weekday
+        assert "mon/wed" not in prompt
+
+
 class TestDirectCalendarPromptContract:
     """DEFAULT_SYSTEM_PROMPT routes calendar writes to the 3 event tools (AC3)."""
 
