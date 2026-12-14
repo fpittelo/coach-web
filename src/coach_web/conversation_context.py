@@ -717,14 +717,16 @@ def render_cross_thread_brief(
 ) -> str | None:
     """Render the fenced cross-session DATA block (pure; C7 caps + fencing).
 
-    Sections are appended in a fixed order — prior threads, debriefs,
-    neutral stale-unrated history, open actions — each bounded by its OWN
-    budget (so one source can never starve
-    the others) and by the running :data:`CROSS_THREAD_BRIEF_MAX_CHARS`
-    total, which reserves the fence/directive scaffolding up front. Items
-    are appended in caller order (the reader hands them newest first) and
-    the first item that does not fit stops its section — a deterministic,
-    documented truncation order.
+    Sections are appended in a fixed priority order — prior threads,
+    debriefs, fresh open actions, neutral stale-unrated history — each
+    bounded by its OWN budget and by the running
+    :data:`CROSS_THREAD_BRIEF_MAX_CHARS` total, which reserves the
+    fence/directive scaffolding up front. Items are appended in caller order
+    (the reader hands them newest first) and the first item that does not
+    fit stops its section. Under global saturation the neutral stale-unrated
+    history section yields first; it is assembled after the fresh open
+    actions. This is a priority order, not an absolute no-starvation
+    guarantee: every section still competes for the global cap.
 
     Returns ``None`` when no source produced content: the seam then emits no
     block and the prompt stays byte-equivalent to the no-history assembly
