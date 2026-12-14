@@ -268,6 +268,31 @@ class TestWeekApproveEndpoint:
         assert rest_day["category"] == "NOTE"
         assert "icu_training_load" not in rest_day
 
+    def test_structured_day_batch_event_carries_erg_workout_doc(
+        self,
+        week_client: tuple[TestClient, WeekHub],
+        migrated_db: Path,
+    ) -> None:
+        """An approved structured day syncs to Zwift ERG with explicit-watt DSL (#469)."""
+        client, hub = week_client
+        days = [_raw_day(index) for index in range(7)]
+        days[1] = _raw_day(
+            1,
+            steps=[
+                {"label": "Warm-up", "duration_minutes": 15, "target_power_watts": 160},
+                {"label": "Threshold", "duration_minutes": 45, "target_power_watts": 245},
+                {"label": "Cool-down", "duration_minutes": 15, "target_power_watts": 120},
+            ],
+        )
+
+        response = _post_week(client, days=days)
+
+        assert response.status_code == 200
+        tuesday = next(draft for draft in hub.execute_batches[0] if draft["date"] == "2026-10-06")
+        assert tuesday["workout_doc"] == (
+            "- Warm-up 15m 160w\n- Threshold 45m 245w\n- Cool-down 15m 120w"
+        )
+
     def test_partial_failure_reports_per_day_results_and_stays_submitted(
         self, settings: Settings, migrated_db: Path
     ) -> None:

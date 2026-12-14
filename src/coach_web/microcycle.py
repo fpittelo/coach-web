@@ -32,8 +32,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Mapped, mapped_column
 
 from coach_web.db import Base
-from coach_web.models import _validate_iso_week, validate_iso_date
+from coach_web.models import (
+    PlanProposal,
+    WorkoutStep,
+    _validate_iso_week,
+    validate_iso_date,
+)
 from coach_web.periodization import PeriodizationPhase
+from coach_web.workout_doc import build_workout_doc
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +66,9 @@ MAX_WEEK_DAYS = 7
 
 MAX_ZONES_PER_DAY = 5
 """Cap on the zones list per day (#165 sketch)."""
+
+MAX_DAY_STEPS = 20
+"""Upper bound on structured workout steps a single day may carry (#469)."""
 
 MAX_SESSION_TITLE_LENGTH = 200
 """Cap on a single session title."""
@@ -149,6 +158,15 @@ class DaySlot(BaseModel):
         max_length=MAX_ZONES_PER_DAY,
         description="Training zones, e.g. ['Z4', 'Z5']",
     )
+    steps: list[WorkoutStep] = Field(
+        default_factory=list,
+        max_length=MAX_DAY_STEPS,
+        description=(
+            "Structured workout steps for structured training days; include "
+            "explicit target_power_watts so the approved event carries ERG-ready "
+            "workout_doc DSL (ignored on rest days)"
+        ),
+    )
     planned_tss: float = Field(default=0, ge=0, description="Planned training stress")
     duration_minutes: float = Field(default=0, ge=0, description="Planned duration")
     rest_day: bool = Field(default=False, description="True when the day is a rest day")
@@ -169,6 +187,21 @@ class DaySlot(BaseModel):
         if any(len(item) > MAX_ZONE_LENGTH for item in stripped):
             raise ValueError(f"zones are capped at {MAX_ZONE_LENGTH} characters")
         return stripped
+
+    @model_validator(mode="after")
+    def _require_explicit_watts_for_structured_steps(self) -> "DaySlot":
+        """Structured non-rest steps must carry explicit watts (HOME Rule #6).
+
+        The shared ``WorkoutStep`` model still permits percent targets for
+        other flows; the weekly ERG contract is enforced here so a structured
+        day can never emit ``%`` DSL. Rest days keep their lightweight NOTE
+        behavior and ignore any stray steps.
+        """
+        if not self.rest_day:
+            for step in self.steps:
+                if step.target_power_watts is None:
+                    raise ValueError("structured day steps must carry explicit target_power_watts")
+        return self
 
 
 class WeeklyPlanDraft(BaseModel):
@@ -740,6 +773,17 @@ def build_batch_event_draft(day: DaySlot, week_id: str) -> dict[str, Any]:
         draft["moving_time_seconds"] = int(round(day.duration_minutes * 60))
     if day.planned_tss > 0:
         draft["icu_training_load"] = day.planned_tss
+    if not day.rest_day and day.steps:
+        workout_doc = build_workout_doc(
+            PlanProposal(
+                title=day.session_title,
+                week_id=week_id,
+                summary=day.focus or day.session_title,
+                steps=day.steps,
+            )
+        )
+        if workout_doc:
+            draft["workout_doc"] = workout_doc
     return draft
 
 
