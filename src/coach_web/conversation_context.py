@@ -810,14 +810,14 @@ def render_cross_thread_brief(
         CROSS_THREAD_BRIEF_DEBRIEF_BUDGET,
     )
     add_section(
-        CROSS_THREAD_BRIEF_HISTORY_HEADER,
-        history_items,
-        CROSS_THREAD_BRIEF_HISTORY_BUDGET,
-    )
-    add_section(
         CROSS_THREAD_BRIEF_ACTIONS_HEADER,
         action_items,
         CROSS_THREAD_BRIEF_OPEN_ACTION_BUDGET,
+    )
+    add_section(
+        CROSS_THREAD_BRIEF_HISTORY_HEADER,
+        history_items,
+        CROSS_THREAD_BRIEF_HISTORY_BUDGET,
     )
 
     if not sections:

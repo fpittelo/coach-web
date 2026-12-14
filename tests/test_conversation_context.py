@@ -1010,6 +1010,51 @@ class TestRenderCrossThreadBrief:
             is None
         )
 
+    def test_open_actions_precede_neutral_history(self) -> None:
+        """Fresh actionable sessions outrank neutral history (#486 review fix)."""
+        brief = render_cross_thread_brief(
+            prior_summaries=[],
+            debriefs=[],
+            open_actions=["2026-11-19 — Threshold 3x12"],
+            history_notes=["trained Stale ride on 2026-11-18 — unrated"],
+        )
+
+        assert brief is not None
+        assert brief.index(CROSS_THREAD_BRIEF_ACTIONS_HEADER) < brief.index(
+            CROSS_THREAD_BRIEF_HISTORY_HEADER
+        )
+
+    def test_saturated_brief_keeps_open_actions_and_trims_history(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The global cap sacrifices neutral history, never fresh actions (#486)."""
+        monkeypatch.setattr("coach_web.conversation_context.CROSS_THREAD_BRIEF_MAX_CHARS", 6400)
+        summaries = [
+            CrossThreadSummaryFact(last_active_at="2026-11-01T00:00:00+00:00", summary="s" * 1200)
+            for _ in range(5)
+        ]
+        debriefs = [
+            CrossThreadDebriefFact(
+                plan_session_key=f"2026-11-{10 + index:02d}",
+                severity=None,
+                notes="d" * 800,
+            )
+            for index in range(5)
+        ]
+
+        brief = render_cross_thread_brief(
+            prior_summaries=summaries,
+            debriefs=debriefs,
+            open_actions=["A" * 300],
+            history_notes=["H" * 300, "h" * 300, "h" * 300],
+        )
+
+        assert brief is not None
+        assert CROSS_THREAD_BRIEF_ACTIONS_HEADER in brief
+        assert "A" * 300 in brief
+        assert CROSS_THREAD_BRIEF_HISTORY_HEADER not in brief
+        assert "H" * 300 not in brief
+
     def test_fence_labels_historical_data_and_the_synthesis_directive(self) -> None:
         """The block is fenced, labelled historical, and asks for ICU synthesis."""
         brief = render_cross_thread_brief(
