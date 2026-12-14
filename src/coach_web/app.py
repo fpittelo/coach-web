@@ -1037,6 +1037,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     thread_id=turn_thread.id,
                     cipher=cipher,
                     today=today,
+                    freshness_hours=settings.DEBRIEF_NUDGE_FRESHNESS_HOURS,
                 )
                 user_write = await record_user_turn(
                     session_factory,

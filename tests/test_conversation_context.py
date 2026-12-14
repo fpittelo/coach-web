@@ -53,6 +53,7 @@ from coach_web.conversation_context import (
     CROSS_THREAD_BRIEF_DEBRIEFS_HEADER,
     CROSS_THREAD_BRIEF_DIRECTIVE,
     CROSS_THREAD_BRIEF_END,
+    CROSS_THREAD_BRIEF_HISTORY_HEADER,
     CROSS_THREAD_BRIEF_LINE_PREFIX,
     CROSS_THREAD_BRIEF_MAX_CHARS,
     CROSS_THREAD_BRIEF_MAX_DEBRIEFS,
@@ -1009,6 +1010,51 @@ class TestRenderCrossThreadBrief:
             is None
         )
 
+    def test_open_actions_precede_neutral_history(self) -> None:
+        """Fresh actionable sessions outrank neutral history (#486 review fix)."""
+        brief = render_cross_thread_brief(
+            prior_summaries=[],
+            debriefs=[],
+            open_actions=["2026-11-19 — Threshold 3x12"],
+            history_notes=["trained Stale ride on 2026-11-18 — unrated"],
+        )
+
+        assert brief is not None
+        assert brief.index(CROSS_THREAD_BRIEF_ACTIONS_HEADER) < brief.index(
+            CROSS_THREAD_BRIEF_HISTORY_HEADER
+        )
+
+    def test_saturated_brief_keeps_open_actions_and_trims_history(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The global cap sacrifices neutral history, never fresh actions (#486)."""
+        monkeypatch.setattr("coach_web.conversation_context.CROSS_THREAD_BRIEF_MAX_CHARS", 6400)
+        summaries = [
+            CrossThreadSummaryFact(last_active_at="2026-11-01T00:00:00+00:00", summary="s" * 1200)
+            for _ in range(5)
+        ]
+        debriefs = [
+            CrossThreadDebriefFact(
+                plan_session_key=f"2026-11-{10 + index:02d}",
+                severity=None,
+                notes="d" * 800,
+            )
+            for index in range(5)
+        ]
+
+        brief = render_cross_thread_brief(
+            prior_summaries=summaries,
+            debriefs=debriefs,
+            open_actions=["A" * 300],
+            history_notes=["H" * 300, "h" * 300, "h" * 300],
+        )
+
+        assert brief is not None
+        assert CROSS_THREAD_BRIEF_ACTIONS_HEADER in brief
+        assert "A" * 300 in brief
+        assert CROSS_THREAD_BRIEF_HISTORY_HEADER not in brief
+        assert "H" * 300 not in brief
+
     def test_fence_labels_historical_data_and_the_synthesis_directive(self) -> None:
         """The block is fenced, labelled historical, and asks for ICU synthesis."""
         brief = render_cross_thread_brief(
@@ -1302,6 +1348,47 @@ class TestBuildCrossThreadBrief:
         assert brief is not None
         assert CROSS_THREAD_BRIEF_ACTIONS_HEADER in brief
         assert "2026-11-19 — Threshold 3x12" in brief
+
+    async def test_stale_unrated_session_is_neutral_history_not_open_action(
+        self, db_session_factory: Any, db_path: Path
+    ) -> None:
+        """A stale unrated session is history, never pending business (#486)."""
+        await _seed_open_action(
+            db_session_factory, session_key="2026-11-18", title="Threshold 3x12"
+        )
+        brief = await build_cross_thread_brief(
+            db_session_factory,
+            athlete_id=OWNER,
+            thread_id=_NO_SUCH_THREAD,
+            cipher=_cipher(),
+            today=_TODAY,
+        )
+
+        assert brief is not None
+        assert CROSS_THREAD_BRIEF_ACTIONS_HEADER not in brief
+        assert CROSS_THREAD_BRIEF_HISTORY_HEADER in brief
+        assert "trained Threshold 3x12 on 2026-11-18 — unrated" in brief
+        assert "2026-11-18 — Threshold 3x12" not in brief
+
+    async def test_in_threshold_unrated_session_remains_an_open_action(
+        self, db_session_factory: Any, db_path: Path
+    ) -> None:
+        """The shared 72h boundary keeps a 3-day-old session actionable (#476/#478)."""
+        await _seed_open_action(
+            db_session_factory, session_key="2026-11-19", title="Threshold 3x12"
+        )
+        brief = await build_cross_thread_brief(
+            db_session_factory,
+            athlete_id=OWNER,
+            thread_id=_NO_SUCH_THREAD,
+            cipher=_cipher(),
+            today=_TODAY,
+        )
+
+        assert brief is not None
+        assert CROSS_THREAD_BRIEF_ACTIONS_HEADER in brief
+        assert "2026-11-19 — Threshold 3x12" in brief
+        assert CROSS_THREAD_BRIEF_HISTORY_HEADER not in brief
 
     async def test_only_the_five_most_recent_prior_threads_are_used(
         self, db_session_factory: Any, db_path: Path
