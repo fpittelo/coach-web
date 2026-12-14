@@ -1580,7 +1580,10 @@ def week_plan_tool_schema() -> dict[str, Any]:
                 "current ISO week bounds stated in the system prompt (Monday "
                 "through Sunday), never compute dates yourself; total_tss must "
                 "equal the sum of the days' planned_tss and hard_days + "
-                "easy_days + rest days must equal the day count."
+                "easy_days + rest days must equal the day count. For structured "
+                "training days, include steps with explicit target_power_watts "
+                "(and cadence_rpm when relevant) so the approved event carries "
+                "ERG-ready workout_doc DSL; rest days need no steps."
             ),
             "parameters": WeeklyPlanDraft.model_json_schema(),
         },

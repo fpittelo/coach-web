@@ -26,6 +26,7 @@ from coach_web.microcycle import (
     APPROVED_WEEK_DIGEST_MAX_CHARS,
     CALENDAR_WRITE_FAILED,
     COACH_BATCH_CREATE_EVENTS_TOOL,
+    MAX_DAY_STEPS,
     DaySlot,
     PlanDraftRow,
     WeekApprovalRequest,
@@ -414,6 +415,61 @@ class TestBuildBatchEventDraft:
             draft = build_batch_event_draft(DaySlot.model_validate(_raw_day(index)), "2026-W41")
             assert pattern.fullmatch(draft["external_id"])
             assert len(draft["external_id"]) <= 128
+
+    def test_structured_training_day_carries_deterministic_explicit_watt_workout_doc(
+        self,
+    ) -> None:
+        """A structured day emits stable-ordered explicit-watt ERG DSL (#469)."""
+        steps = [
+            {
+                "label": "Warm-up",
+                "duration_minutes": 15,
+                "target_power_watts": 160,
+                "cadence_rpm": 90,
+            },
+            {
+                "label": "Threshold",
+                "duration_minutes": 45,
+                "target_power_watts": 245,
+                "cadence_rpm": 88,
+            },
+            {"label": "Cool-down", "duration_minutes": 15, "target_power_watts": 120},
+        ]
+        day = DaySlot.model_validate(_raw_day(1, steps=steps))
+
+        draft = build_batch_event_draft(day, "2026-W41")
+
+        assert draft["workout_doc"] == (
+            "- Warm-up 15m 160w 90rpm\n" "- Threshold 45m 245w 88rpm\n" "- Cool-down 15m 120w"
+        )
+        # Stable ordering and byte-identical rendering across rebuilds.
+        assert build_batch_event_draft(day, "2026-W41")["workout_doc"] == draft["workout_doc"]
+
+    def test_unstructured_training_day_has_no_workout_doc(self) -> None:
+        """Backward compatibility: a stepless training day keeps today's payload."""
+        draft = build_batch_event_draft(DaySlot.model_validate(_raw_day(1)), "2026-W41")
+
+        assert "workout_doc" not in draft
+
+    def test_rest_day_with_steps_stays_a_note_without_workout_doc(self) -> None:
+        """Rest days remain lightweight NOTEs even if stray steps are supplied."""
+        steps = [{"label": "Ignored", "duration_minutes": 10, "target_power_watts": 100}]
+        day = DaySlot.model_validate(_raw_day(6, steps=steps))
+
+        draft = build_batch_event_draft(day, "2026-W41")
+
+        assert draft["category"] == "NOTE"
+        assert "workout_doc" not in draft
+
+    def test_day_slot_caps_structured_step_count(self) -> None:
+        """The structured-step list is bounded like every other day field."""
+        steps = [
+            {"label": f"Step {index}", "duration_minutes": 1, "target_power_watts": 100}
+            for index in range(MAX_DAY_STEPS + 1)
+        ]
+
+        with pytest.raises(ValidationError):
+            DaySlot.model_validate(_raw_day(1, steps=steps))
 
 
 # ---------------------------------------------------------------------------
