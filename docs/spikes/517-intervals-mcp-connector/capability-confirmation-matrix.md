@@ -5,6 +5,8 @@
 > **Closed dispositions only.** Every row is `map`, `adapt to official tooling`, `PO-approved drop`, or `PO-approved re-scope`. No row retains the sidecar, a REST/API-key fallback, or a feature flag. Rows marked **PO-approved** require explicit recorded PO acceptance (and cyber acceptance where security-relevant) before implementation dispatch; until then they are proposed drops/re-scopes, not silent removals.
 >
 > **Authority note (C6):** the OAuth grant appears **account-wide** with no observable read-only scope variant (`intervals:read` advertised, writes exposed live); client-side default-deny and deterministic write guards are the only write control. Client-side denies do not reduce token authority.
+>
+> **COND-3 requirement (bound to #520):** the allow-list must be an explicit **enumerated allow-list with ordered explicit denies**, naming at minimum `disconnect`, `send_feedback`, all `coach_*` tools, and every write/delete/settings/bulk-apply tool not mapped by this matrix, bound by a **committed classification fixture** with **unknown=deny** and **negative tests** (portfolio MADR-0043 D2 / gate-9 pattern) — connection-control and unmapped write tools are denied **by name**, not only by absence.
 
 ## 1. Current model-facing tools (19 reads + 3 direct writes)
 
@@ -73,3 +75,11 @@ The connector's confirmation mechanics (how it asks the connected assistant to s
 3. **W1–W3 / weekly batch / mirror** confirmation, idempotency/upsert, result-success and `workout_doc` erasure semantics are unobserved; writes stay disabled until deterministic equivalents are verified, or a PO-approved re-scope/drop is recorded.
 4. **Strava-origin activities** expose date only (documented) — capability reduction vs direct REST/API-key sidecar; must be disclosed in user docs/DPIA-lite; not a sidecar-retention reason.
 5. **Provider-side processing/logging claims** (≤1h short-lived copies, pseudonymized metadata logging, no conversation/training-data recording) are vendor claims, not independently verified controls; no nLPD compliance claim.
+
+## 5. Review conditions binding this matrix (PR #524 comment 7991531826)
+
+- **COND-3 (C5/C6 — bound to #520):** #520 must implement the official-tool allow-list as an explicit enumerated allow-list with ordered explicit denies naming at minimum `disconnect`, `send_feedback`, all `coach_*` tools, and every write/delete/settings/bulk-apply tool not mapped by the AC5 matrix, bound by a committed classification fixture with unknown=deny and negative tests (portfolio MADR-0043 D2 / gate-9 pattern) — connection-control and unmapped write tools are denied by name, not only by absence.
+- **COND-4 (C4):** DPIA-lite open items (provider subprocessors/DPA linkage, OpenRouter provider DPA reference, granted-scope/consent witness R2) remain open and may not be closed by assertion; explicit recorded owner acceptance of the DPIA-lite is required before any implementation dispatch.
+- **COND-5 (consent gate + C8):** AC2/AC5 live rows may not be marked observed from portfolio MADR-0043 evidence alone; PO chose **Option A** (owner probe) on 2026-12-23. Until redacted owner-probe evidence is reviewed, every `unobserved`/`NOT OBSERVED` cell above remains unobserved and every write whose deterministic equivalent is unverified remains disabled.
+- **COND-6 (C9 / cross-repo):** portfolio MADR-0043 R6 API-key revocation deferral is recorded at **#635 comment 7989740868** (MADR-0043 file text D3 reads as directing revocation while the acceptance record defers it; coach-web follows the deferral, does not edit the other repository, and must not describe the key as compromised); revocation only at #523 AC6 step 4 after cutover + rollback window.
+- **COND-7 (CI drift):** routed to maintenance issue #525; not part of the #517 diff and not part of the matrix implementation scope.
