@@ -154,43 +154,71 @@ Required sequence (AC6, preserved verbatim in order):
 | Config / topology / images | `compose.yaml`, `compose.dev.yml`, `compose.qa.yml`, `compose.prod.yml`, `.env.example`, `.env.dev.example`, `.env.qa.example`, `.env.prod.example`, `Dockerfile`, `Dockerfile.landing`, `pyproject.toml`, `uv.lock`, `landing/**`, `deploy/**/*.in` |
 | Workflows | `.github/workflows/*.yml`, `.github/workflows/*.yaml` |
 | Scripts | `scripts/**/*.sh`, `scripts/**/*.py` |
-| As-built docs | `README.md`, `docs/**/*.md` **excluding `docs/spikes/**`** (covers top-level `docs/*.md` incl. `accessibility.md`, `admin_guide.md`, `architecture.md`, `e2e-checklist.md`, `license.md`, `security.md`, `user_guide.md`; `docs/architecture/**/*.md`; and `docs/adr/**/*.md` subject to the sole exception below) |
+| As-built docs | `README.md`, `docs/**/*.md` **excluding only `docs/spikes/517-intervals-mcp-connector/**`** (covers top-level `docs/*.md` incl. `accessibility.md`, `admin_guide.md`, `architecture.md`, `e2e-checklist.md`, `license.md`, `security.md`, `user_guide.md`; `docs/architecture/**/*.md`; `docs/adr/**/*.md` subject to the sole exception below; and every other `docs/**` path remains inside the scan roots — no other `docs/spikes/**` path is excluded) |
 
 **Sole allowed exception inside the scan roots:** `docs/adr/**/*.md` — historical MADR text (including MADR-0044 and amended MADRs 0027/0032/0033/0034). **Historical MADR text is the only allowed exception within the residual scan scope; exceptions must not be widened.**
 
-**Outside the scan roots (excluded by scope definition — not exceptions, never scanned):** `docs/spikes/517-intervals-mcp-connector/*.md` — immutable #517 historical report deliverables (not an as-built surface; they add no exception and cannot trigger a gate failure). Also excluded by scope definition: `.git/**`, `.venv/**`, `**/__pycache__/**`, `.mypy_cache/**`, `.pytest_cache/**`, `.ruff_cache/**`, `.coverage`, binary files, and any path not listed in the scan-roots table above.
+**Outside the scan roots (excluded by scope definition — not exceptions, never scanned):** `docs/spikes/517-intervals-mcp-connector/**` — immutable #517 historical report deliverables (not an as-built surface; they add no exception and cannot trigger a gate failure). **No other `docs/spikes/**` path is excluded**; every other scan-root path remains subject to the gate. Also excluded by scope definition: `.git/**`, `.venv/**`, `**/__pycache__/**`, `.mypy_cache/**`, `.pytest_cache/**`, `.ruff_cache/**`, `.coverage`, binary files, and any path not listed in the scan-roots table above.
 
-**Gate failure condition:** **any residual match inside the scan roots outside `docs/adr/**` fails the gate.** Matches inside `docs/adr/**` are the sole allowed historical-MADR exception; out-of-scope spike reports cannot trigger a failure; no other exception exists.
+**Gate failure condition:** **any residual match inside the scan roots outside `docs/adr/**` fails the gate.** Matches inside `docs/adr/**` are the sole allowed historical-MADR exception; the out-of-scope directory `docs/spikes/517-intervals-mcp-connector/**` cannot trigger a failure; no other exception and no other `docs/spikes/**` exclusion exists.
 
 **Residual patterns scanned (exact token-aware regex set; case-sensitive, `re.search` over UTF-8 file text):**
 `coach-mcp`, `COACH_MCP_[A-Z_]+`, `COACH_SERVER`, `coach-mcp__`, `INTERVALS_API_KEY`, `(?<![A-Za-z0-9])(?:icu_get_(?:completed_sessions|trends|wellness|workout_compliance)|icu_add_session_comment|icu_batch_create_events|intervals_(?:get|list)_[a-z_]+|intervals_(?:create|update|delete)_event)(?![A-Za-z0-9_])`, `(?<![A-Za-z0-9])coach_mcp(?![A-Za-z0-9])`, `verify_icu_crud`, `ghcr\.io/fpittelo/coach`.
 The legacy tool patterns are **token-aware** and match only the actual sidecar tool identifiers (`icu_get_*`, `icu_add_session_comment`, `icu_batch_create_events`, `intervals_get_*`, `intervals_list_*`, `intervals_create_event`, `intervals_update_event`, `intervals_delete_event`); they do **not** match legitimate non-sidecar identifiers such as `test_mirror_to_icu_defaults_to_false` / `test_mirror_to_icu_accepts_true` in `tests/test_debrief.py:278,284` (verified: no match; no rename needed). **Post-retirement expectation:** zero matches inside the scan roots outside `docs/adr/**`; any match inside the scan roots outside `docs/adr/**` fails the gate.
 
-**Reproducible scanner command (baseline inventory check):**
+**Reproducible ref-aware scanner command (run per ref; verified with `REF=b92273775d295b3558ddc555695aea7ecfc891fb` and `REF=HEAD`):**
 ```bash
-cd /home/frede/projects/HOME/coach-web && python3 - <<'PY'
-import re
-from pathlib import Path
+cd /home/frede/projects/HOME/coach-web && REF=b92273775d295b3558ddc555695aea7ecfc891fb python3 - <<'PY'
+import os, re, subprocess
+ref = os.environ["REF"]
 P = [
     r"coach-mcp", r"COACH_MCP_[A-Z_]+", r"COACH_SERVER", r"coach-mcp__", r"INTERVALS_API_KEY",
     r"(?<![A-Za-z0-9])(?:icu_get_(?:completed_sessions|trends|wellness|workout_compliance)|icu_add_session_comment|icu_batch_create_events|intervals_(?:get|list)_[a-z_]+|intervals_(?:create|update|delete)_event)(?![A-Za-z0-9_])",
     r"(?<![A-Za-z0-9])coach_mcp(?![A-Za-z0-9])", r"verify_icu_crud", r"ghcr\.io/fpittelo/coach",
 ]
 rx = re.compile("|".join(P))
-files = set()
-for p in list(Path("src/coach_web").rglob("*.py")) + list(Path("src/coach_web/static").rglob("*")):
-    if p.is_file() and "__pycache__" not in p.parts: files.add(p)
-for p in Path("tests").rglob("*.py"):
-    if p.is_file() and "__pycache__" not in p.parts: files.add(p)
-for n in ["compose.yaml","compose.dev.yml","compose.qa.yml","compose.prod.yml",".env.example",".env.dev.example",".env.qa.example",".env.prod.example","Dockerfile","Dockerfile.landing","pyproject.toml","uv.lock","README.md"]:
-    if Path(n).is_file(): files.add(Path(n))
-for d, g in [("landing","**/*"),("deploy","**/*.in"),(".github/workflows","*.y*ml"),("scripts","**/*.sh"),("scripts","**/*.py"),("docs","**/*.md")]:
-    for p in Path(d).glob(g):
-        if p.is_file() and "__pycache__" not in p.parts and p.parts[:2] != ("docs","spikes"): files.add(p)
-hits = sorted(str(p) for p in files if rx.search(p.read_text(encoding="utf-8", errors="ignore")))
-print("\n".join(hits))
-print(f"AS_BUILT_HITS={sum(not h.startswith('docs/adr/') for h in hits)} ADR_EXCEPTION_HITS={sum(h.startswith('docs/adr/') for h in hits)}")
+ROOT_FILES = {
+    "compose.yaml", "compose.dev.yml", "compose.qa.yml", "compose.prod.yml",
+    ".env.example", ".env.dev.example", ".env.qa.example", ".env.prod.example",
+    "Dockerfile", "Dockerfile.landing", "pyproject.toml", "uv.lock", "README.md",
+}
+SPIKE_PREFIX = "docs/spikes/517-intervals-mcp-connector/"
+def in_scope(path):
+    if path in ROOT_FILES: return True
+    if path.startswith("src/coach_web/static/"): return True
+    if path.startswith("src/coach_web/") and path.endswith(".py"): return True
+    if path.startswith("tests/") and path.endswith(".py"): return True
+    if path.startswith("landing/"): return True
+    if path.startswith("deploy/") and path.endswith(".in"): return True
+    if path.startswith(".github/workflows/") and path.endswith((".yml", ".yaml")): return True
+    if path.startswith("scripts/") and path.endswith((".sh", ".py")): return True
+    if path.startswith("docs/") and path.endswith(".md"):
+        return not path.startswith(SPIKE_PREFIX)
+    return False
+names = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", ref], text=True).splitlines()
+hits = []
+for path in sorted(n for n in names if in_scope(n)):
+    try: raw = subprocess.check_output(["git", "show", f"{ref}:{path}"])
+    except subprocess.CalledProcessError: continue
+    if b"\x00" in raw[:4096]: continue
+    if rx.search(raw.decode("utf-8", errors="ignore")): hits.append(path)
+asbuilt = [h for h in hits if not h.startswith("docs/adr/")]
+adr = [h for h in hits if h.startswith("docs/adr/")]
+print(f"REF={ref} TOTAL_SCOPED_FILES={sum(1 for n in names if in_scope(n))}")
+print(f"AS_BUILT_HITS={len(asbuilt)}"); print("\n".join(asbuilt))
+print(f"ADR_EXCEPTION_HITS={len(adr)}"); print("\n".join(adr))
 PY
 ```
 
-**Current baseline match inventory at `b922737` (regenerated with the exact token-aware patterns/scanner above; 66 as-built files; `tests/test_debrief.py` does not match the corrected patterns and is not listed):** the as-built files containing at least one residual token are exactly: `.env.dev.example`, `.env.example`, `.env.prod.example`, `.env.qa.example`, `.github/workflows/ci.yaml`, `.github/workflows/cloud-run-deploy.yaml`, `.github/workflows/deploy.yaml`, `README.md`, `compose.dev.yml`, `compose.prod.yml`, `compose.qa.yml`, `compose.yaml`, `docs/admin_guide.md`, `docs/architecture/arc42/01-context-and-building-blocks.md`, `docs/architecture/arc42/02-runtime-and-delivery.md`, `docs/architecture/arc42/03-cross-cutting-and-security.md`, `docs/e2e-checklist.md`, `docs/security.md`, `docs/user_guide.md`, `pyproject.toml`, `scripts/check_sidecar_drift.sh`, `scripts/ci_mcp_auth_triple.sh`, `scripts/e2e-preflight.sh`, `scripts/lane.sh`, `scripts/preflight_auth_token_check.py`, `scripts/preflight_env_permissions_check.py`, `scripts/prod-install.sh`, `scripts/prod-update.sh`, `scripts/prod_update.py`, `scripts/verify_icu_crud.py`, `src/coach_web/agent.py`, `src/coach_web/analysis.py`, `src/coach_web/app.py`, `src/coach_web/briefing.py`, `src/coach_web/config.py`, `src/coach_web/mcp_client.py`, `src/coach_web/mcp_hub.py`, `src/coach_web/microcycle.py`, `src/coach_web/mirror.py`, `src/coach_web/session_context.py`, `src/coach_web/static/app.js`, `tests/conftest.py`, `tests/integration/test_ci_mcp_auth_triple.py`, `tests/integration/test_coach_mcp_auth_probe.py`, `tests/integration/test_compose_topology.py`, `tests/integration/test_lane_script.py`, `tests/integration/test_preflight_auth_token_check.py`, `tests/integration/test_preflight_env_permissions.py`, `tests/integration/test_preflight_loopback.py`, `tests/integration/test_prod_install.py`, `tests/test_agent.py`, `tests/test_analysis.py`, `tests/test_app.py`, `tests/test_briefing.py`, `tests/test_config.py`, `tests/test_divergence_digest.py`, `tests/test_mcp_client.py`, `tests/test_mcp_hub.py`, `tests/test_microcycle.py`, `tests/test_mirror.py`, `tests/test_prod_update.py`, `tests/test_session_context.py`, `tests/test_session_context_integration.py`, `tests/test_static_assets.py`, `tests/test_verify_icu_crud.py`, `tests/test_week_api.py`. (`deploy/systemd/*.in` has zero matches — verified.) Matches inside the sole exception `docs/adr/**`: 10 historical MADR files (allowed); matches in out-of-scope `docs/spikes/517-intervals-mcp-connector/**` are never scanned and cannot trigger a failure.
+**Verified per-ref inventories (regenerated with the ref-aware scanner command above; `tests/test_debrief.py` does not match the corrected token-aware patterns at either ref and is not listed):**
+
+- **`main` `b92273775d295b3558ddc555695aea7ecfc891fb`:** `TOTAL_SCOPED_FILES=181`; **`AS_BUILT_HITS=66`**; **`ADR_EXCEPTION_HITS=9`**.
+- **Feature head `80663dc64b445340895671510ca9cc65a112471e`:** `TOTAL_SCOPED_FILES=182`; **`AS_BUILT_HITS=66`** (as-built inventory identical to `main` — this PR adds only `docs/adr/0044-…md` and `docs/spikes/517-intervals-mcp-connector/**`); **`ADR_EXCEPTION_HITS=10`** (the `main` 9 + `docs/adr/0044-…md`).
+
+**As-built inventory (identical at both `main` `b922737` and feature head; 66 files):** the as-built files containing at least one residual token are exactly: `.env.dev.example`, `.env.example`, `.env.prod.example`, `.env.qa.example`, `.github/workflows/ci.yaml`, `.github/workflows/cloud-run-deploy.yaml`, `.github/workflows/deploy.yaml`, `README.md`, `compose.dev.yml`, `compose.prod.yml`, `compose.qa.yml`, `compose.yaml`, `docs/admin_guide.md`, `docs/architecture/arc42/01-context-and-building-blocks.md`, `docs/architecture/arc42/02-runtime-and-delivery.md`, `docs/architecture/arc42/03-cross-cutting-and-security.md`, `docs/e2e-checklist.md`, `docs/security.md`, `docs/user_guide.md`, `pyproject.toml`, `scripts/check_sidecar_drift.sh`, `scripts/ci_mcp_auth_triple.sh`, `scripts/e2e-preflight.sh`, `scripts/lane.sh`, `scripts/preflight_auth_token_check.py`, `scripts/preflight_env_permissions_check.py`, `scripts/prod-install.sh`, `scripts/prod-update.sh`, `scripts/prod_update.py`, `scripts/verify_icu_crud.py`, `src/coach_web/agent.py`, `src/coach_web/analysis.py`, `src/coach_web/app.py`, `src/coach_web/briefing.py`, `src/coach_web/config.py`, `src/coach_web/mcp_client.py`, `src/coach_web/mcp_hub.py`, `src/coach_web/microcycle.py`, `src/coach_web/mirror.py`, `src/coach_web/session_context.py`, `src/coach_web/static/app.js`, `tests/conftest.py`, `tests/integration/test_ci_mcp_auth_triple.py`, `tests/integration/test_coach_mcp_auth_probe.py`, `tests/integration/test_compose_topology.py`, `tests/integration/test_lane_script.py`, `tests/integration/test_preflight_auth_token_check.py`, `tests/integration/test_preflight_env_permissions.py`, `tests/integration/test_preflight_loopback.py`, `tests/integration/test_prod_install.py`, `tests/test_agent.py`, `tests/test_analysis.py`, `tests/test_app.py`, `tests/test_briefing.py`, `tests/test_config.py`, `tests/test_divergence_digest.py`, `tests/test_mcp_client.py`, `tests/test_mcp_hub.py`, `tests/test_microcycle.py`, `tests/test_mirror.py`, `tests/test_prod_update.py`, `tests/test_session_context.py`, `tests/test_session_context_integration.py`, `tests/test_static_assets.py`, `tests/test_verify_icu_crud.py`, `tests/test_week_api.py`. (`deploy/systemd/*.in` has zero matches — verified.)
+
+**ADR-exception inventories (allowed historical MADR text inside scan roots):**
+- **`main` `b922737` — 9 files:** `docs/adr/0008-persistence-data-classification.md`, `docs/adr/0010-proactivity-model.md`, `docs/adr/0024-always-on-prod-lane-release-verified-auto-update.md`, `docs/adr/0025-conversation-memory-model-retention-and-injection-contract.md`, `docs/adr/0027-cloud-run-production-operating-model.md`, `docs/adr/0033-retire-github-mcp-sidecar-two-container-pod.md`, `docs/adr/0034-direct-conversational-calendar-writes.md`, `docs/adr/0035-release-triggered-cloud-run-deploy.md`, `docs/adr/README.md`.
+- **Feature head `80663dc` — 10 files:** the 9 above plus `docs/adr/0044-transition-coach-web-to-the-official-intervals-icu-mcp-connector-with-oauth-and-retire-the-coach-mcp-sidecar.md`.
+
+Matches in out-of-scope `docs/spikes/517-intervals-mcp-connector/**` are never scanned and cannot trigger a failure; no other `docs/spikes/**` path is excluded.
