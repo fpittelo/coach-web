@@ -13,9 +13,14 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src/ ./src/
 
+# certifi floor guard (#530, CVE-2026-144304 / GHSA-6q48-6c7w-9gw2): the
+# Dockerfile installs the built wheel without consuming uv.lock, so fail the
+# build closed if pip ever resolves a certifi below 2026.10.19 (httpx's default
+# trust store is certifi.where(); 2026.7.22 bundled the revoked emSign root).
 RUN pip install --no-cache-dir build && \
     python -m build --wheel && \
-    pip install --no-cache-dir --target=/install/wheels dist/*.whl
+    pip install --no-cache-dir --target=/install/wheels dist/*.whl && \
+    PYTHONPATH=/install/wheels python -c 'import importlib.metadata as m; ver = m.version("certifi"); assert tuple(int(p) for p in ver.split(".")[:3]) >= (2026, 10, 19), "certifi " + ver + " below CVE-2026-144304 floor 2026.10.19"; print("certifi", ver)'
 
 # --- Runtime stage ---
 FROM python:3.12-slim AS runtime
