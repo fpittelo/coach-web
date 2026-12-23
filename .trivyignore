@@ -56,8 +56,9 @@ CVE-2026-107494
 # debian 13.8 (trixie) base-image findings from the 2026-12-23 triage (#525):
 # no fixed package is reachable in python:3.12-slim — trixie and
 # trixie-security still ship the vulnerable versions (each tagged <no-dsa>
-# minor by Debian); fixes exist only in unstable/sid. Re-triage with the
-# base-image block on 2027-01-03.
+# minor by Debian). Where a fix exists, it is currently only in sid/unstable;
+# CVE-2026-154739 and CVE-2026-154740 remain unfixed in sid/unstable as well.
+# Re-triage with the base-image block on 2027-01-03.
 # dpkg (1.22.22, trixie): CVE-2026-91094 directory traversal when unpacking
 # 3.0 (quilt) source packages via dpkg-source with an attacker .pc symlink
 # tree. Fixed only in unstable 1.23.12; trixie/trixie-security unfixed.
