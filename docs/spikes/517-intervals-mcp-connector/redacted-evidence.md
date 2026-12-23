@@ -94,17 +94,17 @@ Disposable DCR clients created during the probe: four (no secret, no tokens); th
 
 **Required dependent-child regression tests:** canary tokens/code/state/verifier/secret never appear in captured logs, HTTP access logs (callback query string excluded), browser URLs/cookies (except the encrypted HttpOnly state cookie), SQLite, GCS/local files, or GitHub evidence; SDK auth logger suppressed/redacted; exception mapping asserted.
 
-## 9. Probe limitations and owner-consent gate — RESOLVED via Option A (2026-12-23)
+## 9. Probe limitations and owner-consent gate — RESOLVED via Option A (2026-12-23; security-verified)
 
-The owner-consent gate was **resolved by the Option-A owner probe completed by @fpittelo on 2026-12-23** (redacted evidence at `/tmp/opencode/517-owner-probe-evidence.json`, mode 0600; redaction gate passed). The facts below were observed through the exact locked SDK path (`mcp 2.2.0`, `httpx2 2.13.0`) via owner browser consent; see §10 for the concise observed record.
+The owner-consent gate was **resolved by the Option-A owner probe completed by @fpittelo on 2026-12-23** (redacted evidence at `/tmp/opencode/517-owner-probe-evidence.json`, mode 0600; redaction gate passed) and **security-verified by the post-probe @cyber-security review (head `24cab5a`, PR #524 comment 7991888834; COND-5(a) satisfied)**. The facts below were observed through the exact locked SDK path (`mcp 2.2.0`, `httpx2 2.13.0`) via owner browser consent; see §10 for the concise observed record.
 
 **Observed via the owner probe (2026-12-23):**
 - successful authorization-code exchange with a real consent code (token endpoint `200`; `token_type=Bearer`; `expires_in` present; refresh token present; granted scope names `["intervals:read"]`);
 - authenticated MCP `initialize` (`protocol_version=2025-11-25`; server name present; instructions present) and `tools/list` (**44 tools**);
 - input schemas for all 44 tools (field names/types/required fields and read-only/destructive/idempotent hints); `output_schema_present=false` for all 44; required `llm_model` on all 44 and required `context` on 43 (all except `send_feedback`); confirmation-related fields present on 16 tools; `coach_*` tools: 0;
-- live token revocation for both refresh and access tokens returned `200` (`remote_revocation_confirmed=true`; RAM tokens cleared).
+- live token revocation for both refresh and access tokens returned `200` (`remote_revocation_confirmed=true`; RAM tokens cleared). **Clarification (COND-8b):** `remote_revocation_confirmed=true` denotes **HTTP-200 acceptance of the revocation request, not verified token invalidation** — the AS returns `200` for bogus tokens (unauthenticated probe §5) and post-revocation rejection was not tested; disconnect treats remote revocation as best-effort (`200` ≠ invalidation) and instructs Settings → connected apps.
 
-**Still unobserved (honest gaps):**
+**Still unobserved (honest gaps; binding ACs in #519/#520 per amended COND-5):**
 - write/confirmation flow semantics (no write probes; confirmation/elicitation semantics and `confirm`/`confirmation_token` behavior remain unobserved);
 - read-only tool **result** shapes/content (the three smoke candidates `get_status`, `get_orientation`, `get_readiness` were skipped because they require `context` and `llm_model`; no tool result payloads were observed);
 - actual token lifetimes, refresh-token rotation/reuse behavior, and post-revocation token rejection (no refresh was performed; revocation `200` is recorded but not verified by a subsequent token use);
@@ -127,7 +127,7 @@ Portfolio MADR-0043 remains prior portfolio evidence; the coach-web probe now in
 | MCP `initialize` / `tools/list` | `initialize_ok=true`; protocol version `2025-11-25`; server name present; instructions present; `tools_list_count=44`; `coach_*` tools 0; output schema present 0/44 |
 | Tool schema metadata | 44 tools with input field names/types/required; 20 tools `read_only_hint=true` (19 documented reads + `send_feedback`), 24 `read_only_hint=false`; 23 `destructive_hint=true` (incl. `add_activity_comment`), `log_activity` destructive false; `llm_model` required on 44/44; `context` required on 43/44 (absent only on `send_feedback`); 16 tools expose `confirm` (only `disconnect` requires it), 15 of those also expose optional `confirmation_token`; none require `confirmation_token` |
 | Read-only smoke | `get_status`, `get_orientation`, `get_readiness` all **skipped** (`required_arguments_present`: `context`, `llm_model`) — no tool result payload observed; confirmation mechanics unobserved (no write probes) |
-| Disconnect / revocation | Revocation endpoint `https://mcp.intervals.icu/token`; POST for `refresh_token` → `200`, POST for `access_token` → `200`; `transport_error=false`; `remote_revocation_confirmed=true`; `ram_tokens_cleared=true` |
+| Disconnect / revocation | Revocation endpoint `https://mcp.intervals.icu/token`; POST for `refresh_token` → `200`, POST for `access_token` → `200`; `transport_error=false`; `remote_revocation_confirmed=true` (**HTTP-200 acceptance of the revocation request, not verified token invalidation** — AS returns `200` for bogus tokens per §5; post-revocation rejection untested); `ram_tokens_cleared=true` |
 | HTTP status sequence (path/status only) | `POST /mcp 401` → `GET /.well-known/oauth-protected-resource/mcp 200` → `GET /.well-known/oauth-authorization-server 200` → `POST /register 201` → `POST /token 200` → `POST /mcp 200` → `POST /mcp 202` → `GET /mcp 405` → `POST /mcp 200` → `DELETE /mcp 405` |
 | Redaction attestation | `canary occurrences in captured logs=0`; `sensitive occurrences in logs={}`; `sensitive occurrences in evidence={}`; `authorization_url_recorded_in_evidence=false`; `callback_query_string_logged=false`; `headers_cookies_tokens_payloads_recorded=false`; `pii_tool_payloads_recorded=false`; logging policy: no DEBUG, SDK auth logger suppressed, httpx2/httpcore2 ≥ WARNING |
 
