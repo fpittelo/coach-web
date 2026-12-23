@@ -160,9 +160,9 @@ Finding: the deploy SA held **project-level** `roles/iap.admin` since the Amendm
 
 **Execution routing:** workflow/compose deltas @devops (#443); app deltas @developer (#442); `docs/admin_guide.md` gains the post-deploy `GITHUB_TOKEN` binding-retirement runbook step (#443). @cyber-security verification of the secret-surface reduction and the B6 repudiation post-state precedes MADR-0033 acceptance (AC2 on #441).
 
-## Amendment 0007 (proposed via MADR-0044, 2026-12-23): single-container pod — retire the coach-mcp sidecar, OAuth credential surface (#517)
+## Amendment 0007 (accepted via MADR-0044, 2026-12-23): single-container pod — retire the coach-mcp sidecar, OAuth credential surface (#517)
 
-**Proposed in the #517 spike; effective only when MADR-0044 is accepted with explicit @fpittelo acceptance linked.** The Cloud Run service moves from the 2-container pod (Amendment 0006) to a **single container (`coach-web`)** and the official Intervals.icu MCP Connector over Streamable HTTP with OAuth replaces the `coach-mcp` sidecar.
+**Accepted via MADR-0044 (2026-12-23, #517 comment 7992017678); effective on acceptance.** The Cloud Run service moves from the 2-container pod (Amendment 0006) to a **single container (`coach-web`)** and the official Intervals.icu MCP Connector over Streamable HTTP with OAuth replaces the `coach-mcp` sidecar.
 
 - **Container topology:** rendered `service.yaml` contains exactly one container (`coach-web`); the `coach-mcp` container, its TCP socket probe, `MCP_TRANSPORT/HOST/PORT` env and `COACH_MCP_URL` are removed. `coach-web` keeps its hardening, IAP/invoker posture, `/health` startup probe, 3600 s timeout, `minScale=0`/`maxScale=1` and snapshot `/data` tmpfs volume.
 - **Secret surface (6 unique objects / 7 bindings → 4 unique / 4 bindings):** `COACH_MCP_AUTH_TOKEN` and `INTERVALS_API_KEY` are removed from the runtime contract; `COACH_MCP_AUTH_REQUIRED` and its fail-closed boot guard are removed; the runtime SA retains per-secret `secretmanager.secretAccessor` on exactly `OPENROUTER_API_KEY`, `GOOGLE_OIDC_CLIENT_SECRET`, `AUTH_SESSION_SECRET`, `DATA_ENCRYPTION_KEY` (4) and the deployer retains per-secret metadata `secretmanager.viewer` on the same 4. The OAuth token/client-info record is encrypted in the dedicated GCS object (MADR-0032 Amendment 0001 / MADR-0044) — no new Secret Manager object or IAM role.

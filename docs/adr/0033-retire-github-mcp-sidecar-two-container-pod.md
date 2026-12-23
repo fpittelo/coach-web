@@ -126,10 +126,10 @@ The six decisions below are **binding on #442/#443** (recorded to prevent mid-st
 
 Epic #440 · downstream #442 (app layer; binding C1/C6) / #443 (topology & infra; binding C3/C5/C7) · MADR-0027 (Amendment 0006 herein) · MADR-0032 (durable encrypted store; #417 closed 2026-11-22) · `docs/security.md` (B4, B6, B10, Secret Boundaries — stale sections per C7, as-built update in #443) · cross-repo cleanup `fpittelo/coach#126` (must include historical content deletion per C8) · incidents 2026-11-22T05:50Z/05:53Z (recorded on #441)
 
-## Amendment 0001 (proposed via MADR-0044, 2026-12-23): retire the remaining coach-mcp sidecar — single-container pod (#517)
+## Amendment 0001 (accepted via MADR-0044, 2026-12-23): retire the remaining coach-mcp sidecar — single-container pod (#517)
 
-**Proposed in the #517 spike; effective only when MADR-0044 is accepted with explicit @fpittelo acceptance linked.** The GitHub-sidecar retirement decisions above **remain in force**; this amendment retires the remaining `coach-mcp` sidecar to reach the mandated target state:
+**Accepted via MADR-0044 (2026-12-23, #517 comment 7992017678); effective on acceptance.** The GitHub-sidecar retirement decisions above **remain in force**; this amendment retires the remaining `coach-mcp` sidecar to reach the mandated target state:
 
 - **Topology:** the 2-container pod (`coach-web` + `coach-mcp`) becomes **one container (`coach-web`)**; `coach-mcp`, its image/digest pins, `depends_on`, healthcheck, env (`INTERVALS_API_KEY`, `COACH_MCP_*`) and the shared internal bearer channel are retired in the same dependent-child sequence as MADR-0027 Amendment 0007 / #517 AC6 manifest.
-- **Decision 2 (dispatch predicate) superseded on acceptance:** `MCPClientHub` no longer manages `coach-mcp`; `COACH_SERVER`, the `coach-mcp__` namespace, the sidecar params-wrapper/bounded-`$ref`/`response_format` adaptation and the sidecar allow-list names are replaced by the official connector contract with a default-deny allow-list (unknown = deny, including changelog-added tools) per MADR-0044 / #517 AC5 matrix.
+- **Decision 2 (dispatch predicate) superseded:** `MCPClientHub` no longer manages `coach-mcp`; `COACH_SERVER`, the `coach-mcp__` namespace, the sidecar params-wrapper/bounded-`$ref`/`response_format` adaptation and the sidecar allow-list names are replaced by the official connector contract with a default-deny allow-list (unknown = deny, including changelog-added tools) per MADR-0044 / #517 AC5 matrix.
 - **Retained:** fail-closed dispatch (no pass-through server), synthetic tools dispatched before refusal, single-server posture (now the official connector), and the B6/B10 documentation posture updated by the final-state docs child (#522).
