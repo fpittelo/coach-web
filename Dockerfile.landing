@@ -20,7 +20,7 @@
 # the build fails; the HTML content SHA-256 is recorded for provenance.
 # ---------------------------------------------------------------------------
 
-# Builder stage — digest-pinned (index digest; resolved 2026-11-22 via the
+# Builder stage — digest-pinned (index digest; resolved 2026-12-23 via the
 # registry manifest API — the same digest `docker buildx imagetools inspect`
 # reports for the multi-platform manifest list).
 #
@@ -30,7 +30,13 @@
 # HIGH,CRITICAL gate). The current supported toolchain (1.27, the C
 # recommendation at build time) is used instead; the digest pin (MADR-0031 C6)
 # is the binding control, and toolchain bumps are re-pinned + re-scanned.
-FROM golang:1.27-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
+#
+# Toolchain bump (#525 triage, 2026-12-23): the previous 1.27-alpine pin
+# shipped Go 1.27.4, whose stdlib carried 5 fixed HIGH CVEs into the binary
+# (CVE-2026-97044, CVE-2026-97048, CVE-2026-97049, CVE-2026-97050,
+# CVE-2026-97053 — all fixed in 1.27.5). Re-pinned to 1.27.5-alpine, whose
+# image config reports GOLANG_VERSION=1.27.5.
+FROM golang:1.27.5-alpine@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS builder
 
 # Canonical console origin (MADR-0031 C6/C7): the CTA target constant. The
 # default is the live console's canonical primary *.a.run.app URL form — the
