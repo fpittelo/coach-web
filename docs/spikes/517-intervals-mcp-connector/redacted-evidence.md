@@ -94,14 +94,41 @@ Disposable DCR clients created during the probe: four (no secret, no tokens); th
 
 **Required dependent-child regression tests:** canary tokens/code/state/verifier/secret never appear in captured logs, HTTP access logs (callback query string excluded), browser URLs/cookies (except the encrypted HttpOnly state cookie), SQLite, GCS/local files, or GitHub evidence; SDK auth logger suppressed/redacted; exception mapping asserted.
 
-## 9. Probe limitations and owner-consent gate
+## 9. Probe limitations and owner-consent gate — RESOLVED via Option A (2026-12-23)
 
-Not observable without the owner's interactive browser consent (Intervals.icu Supporter plan confirmed in MADR-0043; agent must not use browser on authenticated personal apps or invent credentials):
+The owner-consent gate was **resolved by the Option-A owner probe completed by @fpittelo on 2026-12-23** (redacted evidence at `/tmp/opencode/517-owner-probe-evidence.json`, mode 0600; redaction gate passed). The facts below were observed through the exact locked SDK path (`mcp 2.2.0`, `httpx2 2.13.0`) via owner browser consent; see §10 for the concise observed record.
 
-- successful authorization-code exchange with a real consent code;
-- granted scope names / consent-page witness and location-sharing box state;
-- live authenticated `initialize` / `tools/list` / tool schemas/results/confirmation mechanics;
-- live token refresh, access/refresh token lifetimes/rotation, and real-token revocation;
-- authenticated Streamable HTTP session behavior (session ID, SSE stream, server instructions/resources).
+**Observed via the owner probe (2026-12-23):**
+- successful authorization-code exchange with a real consent code (token endpoint `200`; `token_type=Bearer`; `expires_in` present; refresh token present; granted scope names `["intervals:read"]`);
+- authenticated MCP `initialize` (`protocol_version=2025-11-25`; server name present; instructions present) and `tools/list` (**44 tools**);
+- input schemas for all 44 tools (field names/types/required fields and read-only/destructive/idempotent hints); `output_schema_present=false` for all 44; required `llm_model` on all 44 and required `context` on 43 (all except `send_feedback`); confirmation-related fields present on 16 tools; `coach_*` tools: 0;
+- live token revocation for both refresh and access tokens returned `200` (`remote_revocation_confirmed=true`; RAM tokens cleared).
 
-Portfolio MADR-0043 provides prior live evidence for 44 tool names, 2 resources, 0 templates/skills and instructions present after the PO's sign-in on 2026-12-23. Coach-web must record this as a portfolio-evidence cross-reference, not an independent observation; a one-time owner connect/disconnect probe (or explicit PO acceptance of portfolio evidence + deferred authenticated smoke in a child) is required before AC2/AC5 live findings can be marked observed.
+**Still unobserved (honest gaps):**
+- write/confirmation flow semantics (no write probes; confirmation/elicitation semantics and `confirm`/`confirmation_token` behavior remain unobserved);
+- read-only tool **result** shapes/content (the three smoke candidates `get_status`, `get_orientation`, `get_readiness` were skipped because they require `context` and `llm_model`; no tool result payloads were observed);
+- actual token lifetimes, refresh-token rotation/reuse behavior, and post-revocation token rejection (no refresh was performed; revocation `200` is recorded but not verified by a subsequent token use);
+- SSE/session behavior beyond the recorded HTTP statuses (e.g. `GET /mcp` `405`, `DELETE /mcp` `405`; no authenticated streaming session observation);
+- consent-page witness (scope names are taken from the token response; the rendered consent page is not script-observable) and town/region/country sharing boxes;
+- provider-side retention/logging and rate-limit/daily-allowance behavior; MCP resource contents.
+
+Portfolio MADR-0043 remains prior portfolio evidence; the coach-web probe now independently confirms the 44-tool inventory, instructions present, revocation `200`, and the granted-scope discrepancy (`intervals:read` while 24 tools carry `read_only_hint=false`). AC2/AC5 live rows are marked observed only for the facts in §10; unobserved items remain open.
+
+## 10. Owner-consent probe record (Option A, 2026-12-23, outcome `completed`)
+
+**Result:** `outcome="completed"`, `error_code=null`; SDK `mcp 2.2.0` / `httpx2 2.13.0`; total elapsed ~16.25 s (authorization URL ready 0.24 s; owner callback ~14.66 s; initialize 15.03 s; tools/list 15.54 s; disconnect 15.89 s). No auth URL/code/state/token/verifier/header/cookie/payload in evidence or logs.
+
+| Area | Observed fact (redacted) |
+| :--- | :--- |
+| Discovery | PRM + AS metadata unchanged: issuer `https://mcp.intervals.icu`, resource `https://mcp.intervals.icu/mcp`, `scopes_supported=["intervals:read"]`, endpoints `/authorize`, `/token`, `/register`, revocation `/token`, CIMD supported, RFC 9207 `iss` supported, `code_challenge_methods_supported=["S256"]` |
+| Registration | DCR public client: `token_endpoint_auth_method="none"`, `client_secret_issued=false`, `client_id_length=16`, issuer `https://mcp.intervals.icu`, grants `authorization_code` + `refresh_token` |
+| Authorization | `response_type=code`, PKCE S256 challenge present, state 43 chars, `resource` matches endpoint, redirect URI matches; host `mcp.intervals.icu`, path `/authorize`; callback received with code/state/`iss` present and no error |
+| Token exchange | HTTP `200`; `token_type=Bearer`; `expires_in_present=true`; `refresh_token_present=true`; `granted_scope_names=["intervals:read"]`; consent-page witness not script-observable |
+| MCP `initialize` / `tools/list` | `initialize_ok=true`; protocol version `2025-11-25`; server name present; instructions present; `tools_list_count=44`; `coach_*` tools 0; output schema present 0/44 |
+| Tool schema metadata | 44 tools with input field names/types/required; 20 tools `read_only_hint=true` (19 documented reads + `send_feedback`), 24 `read_only_hint=false`; 23 `destructive_hint=true` (incl. `add_activity_comment`), `log_activity` destructive false; `llm_model` required on 44/44; `context` required on 43/44 (absent only on `send_feedback`); 16 tools expose `confirm` (only `disconnect` requires it), 15 of those also expose optional `confirmation_token`; none require `confirmation_token` |
+| Read-only smoke | `get_status`, `get_orientation`, `get_readiness` all **skipped** (`required_arguments_present`: `context`, `llm_model`) — no tool result payload observed; confirmation mechanics unobserved (no write probes) |
+| Disconnect / revocation | Revocation endpoint `https://mcp.intervals.icu/token`; POST for `refresh_token` → `200`, POST for `access_token` → `200`; `transport_error=false`; `remote_revocation_confirmed=true`; `ram_tokens_cleared=true` |
+| HTTP status sequence (path/status only) | `POST /mcp 401` → `GET /.well-known/oauth-protected-resource/mcp 200` → `GET /.well-known/oauth-authorization-server 200` → `POST /register 201` → `POST /token 200` → `POST /mcp 200` → `POST /mcp 202` → `GET /mcp 405` → `POST /mcp 200` → `DELETE /mcp 405` |
+| Redaction attestation | `canary occurrences in captured logs=0`; `sensitive occurrences in logs={}`; `sensitive occurrences in evidence={}`; `authorization_url_recorded_in_evidence=false`; `callback_query_string_logged=false`; `headers_cookies_tokens_payloads_recorded=false`; `pii_tool_payloads_recorded=false`; logging policy: no DEBUG, SDK auth logger suppressed, httpx2/httpcore2 ≥ WARNING |
+
+**Interpretation notes:** The granted scope string `intervals:read` coexists with 24 tools annotated `read_only_hint=false` (writes/deletes/settings/connection) — the scope-discrepancy/account-wide-authority residual (R2) remains open and unchanged. `confirm`/`confirmation_token` input fields being advertised does **not** authorize automatic confirmation or reduce the C6 deterministic-equivalent requirement; confirmation flow semantics remain unobserved and writes remain disabled until verified. `context` and `llm_model` are **required** caller-supplied string inputs for the official tools (43/44 and 44/44); implementation must supply deterministic, validated, bounded values (never derived solely from tool results) under #520.
