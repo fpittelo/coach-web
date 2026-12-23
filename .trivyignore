@@ -53,6 +53,47 @@ CVE-2026-124709
 # 2027-01-03; remove once trixie-security ships 3.5.10-1~deb13u1.
 # exp: 2027-01-03
 CVE-2026-107494
+# debian 13.8 (trixie) base-image findings from the 2026-12-23 triage (#525):
+# no fixed package is reachable in python:3.12-slim — trixie and
+# trixie-security still ship the vulnerable versions (each tagged <no-dsa>
+# minor by Debian). Where a fix exists, it is currently only in sid/unstable;
+# CVE-2026-154739 and CVE-2026-154740 remain unfixed in sid/unstable as well.
+# Re-triage with the base-image block on 2027-01-03.
+# dpkg (1.22.22, trixie): CVE-2026-91094 directory traversal when unpacking
+# 3.0 (quilt) source packages via dpkg-source with an attacker .pc symlink
+# tree. Fixed only in unstable 1.23.12; trixie/trixie-security unfixed.
+# Unreachable: the runtime image carries no source packages or quilt db,
+# dpkg-source is never invoked, and the app runs as non-root UID 10001.
+# exp: 2027-01-03
+CVE-2026-91094
+# glibc (libc-bin + libc6 2.41-12+deb13u6, trixie): CVE-2026-146838
+# MB_CUR_MAX=1 for CP1255 (yi_US locale) can overflow a wcrtomb/wcsrtombs
+# output buffer sized with MB_CUR_MAX. Fixed upstream in glibc 2.43-10 (sid
+# 2.44-6); trixie/trixie-security (deb13u6, the newest upgrade target) are
+# unfixed, so no base-image bump resolves it. Unreachable: the image generates
+# no extra locales (C/POSIX/UTF-8 only), yi_US/CP1255 is absent, and the app
+# never calls wcrtomb/wcsrtombs.
+# exp: 2027-01-03
+CVE-2026-146838
+# libsqlite3-0 (3.46.1-7+deb13u2, debian 13.8 trixie): CVE-2026-119586 command
+# injection in the sqlite3 CLI `.recover` command emitting attacker-planted
+# dot-commands from sqlite_schema.sql values. Fixed only in sid 3.55.0-1;
+# trixie/trixie-security unfixed. Unreachable: coach-web uses the Python
+# sqlite3 binding via SQLAlchemy/aiosqlite — the sqlite3 CLI is not installed
+# or invoked.
+# exp: 2027-01-03
+CVE-2026-119586
+# libsqlite3-0 (3.46.1-7+deb13u2, debian 13.8 trixie): CVE-2026-154739 and
+# CVE-2026-154740 are FTS5 heap buffer overflows (NEAR-query truncated position
+# list / fts5MergePrefixLists crafted index) requiring attacker-controlled SQL
+# or a malicious database file. Unfixed in trixie, trixie-security and
+# sid/unstable (no fixed sqlite release yet). Unreachable: the schema has no
+# FTS5 virtual tables, every query is parameterized SQLAlchemy/Alembic, and the
+# SQLite file is owner-local (single-user, Fernet-encrypted snapshots).
+# exp: 2027-01-03
+CVE-2026-154739
+# exp: 2027-01-03
+CVE-2026-154740
 # pcre2 (CVE-2026-103111) acceptance REMOVED at its 2026-11-03 expiry: the
 # re-triage verified the fix is now in the mutable python:3.12-slim tag the
 # Dockerfile builds from (libpcre2-8-0 10.46-1~deb13u3, measured 2026-11-14),

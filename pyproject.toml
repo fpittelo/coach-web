@@ -60,7 +60,14 @@ dev = [
     "pytest-cov>=5.0.0",
     "respx>=0.21.1",
     "ruff>=0.4.0",
-    "mypy>=1.10.0",
+    # mypy < 2.4: CI installs the dev extras unpinned (`pip install -e .[dev]`),
+    # and mypy 2.5 raises `[no-any-return]` on the yaml/tomllib helpers in
+    # tests/integration/test_version_wiring.py (lines 70/75), turning the Test &
+    # Lint job red while the lock-pinned mypy (uv.lock: 2.3.1) stays green. The
+    # ceiling mirrors the pytest one above: keeps CI on the 2.3.x
+    # lock-compatible resolution; lift it together with a deliberate mypy
+    # upgrade (#525).
+    "mypy>=1.10.0,<2.4",
     "black>=24.0.0",
     "isort>=5.13.0",
     "pyyaml>=6.0",
