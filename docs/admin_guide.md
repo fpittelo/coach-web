@@ -57,7 +57,9 @@ The lane file carries `OPENROUTER_API_KEY`, `INTERVALS_API_KEY` and `AUTH_SESSIO
 
 ---
 
-## 🐳 Local Lane Operations
+## 🐳 Local Docker Lane Operations
+
+> The commands in this section are Docker-specific. For the gated rootless Podman manual exception, use only the [Standard rootless Podman manual QA runbook](qa-standard-podman-runbook.md) after its prior PO + cyber approvals.
 
 ### Prerequisites (one-time)
 
@@ -84,11 +86,13 @@ docker compose -p coach-web-prod -f compose.yaml -f compose.prod.yml --env-file 
 docker compose -p coach-web-qa -f compose.yaml -f compose.qa.yml --env-file .env.qa down
 ```
 
-### Per-lane pre-flight (release gate)
+### Per-lane Docker pre-flight (release gate)
 
 ```bash
-./scripts/e2e-preflight.sh dev   # or qa / prod
+./scripts/e2e-preflight.sh dev   # Docker only: dev / qa / prod
 ```
+
+For the rootless Podman manual exception, the runbook and its direct inspect/listener evidence replace this Docker script only after the explicit #541 AC2 amendment, final @cyber-security approval of the exact exception, and MADR-0046 acceptance/indexing; no gate is removed. PO accepted MADR-0046 on 2026-12-25, but manual use remains gated until indexing and the other pre-use approvals complete.
 
 The pre-flight asserts: every existing lane env file is **mode 600** (MADR-0008 C3, #170), the **exact service set** (`coach-web`, `coach-mcp`) is present and healthy — it uses `docker compose ps -a`, so a crashed/exited sidecar fails the gate instead of being silently absent — coach-web is published on `127.0.0.1` only, sidecars have no published ports, and (prod) `/api/*` returns 401 without a session. It fails fast with a clear message when a lane image is not yet published to GHCR.
 
@@ -399,43 +403,15 @@ docker buildx imagetools inspect ghcr.io/fpittelo/coach:dev
 
 > **Automated rollout (MADR-0024, Sprint 29 #326/#328 — in force from v0.14.0):** tagging is the whole rollout. Within 5 minutes of the GitHub Release the prod lane resolves `:prod`, verifies its digest against the latest release tag, **pulls that verified digest**, snapshots the database, then atomically rewrites `COACH_WEB_IMAGE` and recreates the lane, and finally requires 2/2 healthy and `/healthz` on the release version — otherwise it restores the previous digest automatically. Step 2's manual block is the **fallback**, step 3 is **rollback**; the operational runbook for all of it is *Auto-Update* above.
 
-1. **Staging validation** (release candidate on trunk `main`): dispatch the deploy workflow on `main` with `environment=qa` — CI builds and pushes `ghcr.io/fpittelo/coach-web:qa`. Then locally:
-   ```bash
-   docker compose -p coach-web-qa -f compose.yaml -f compose.qa.yml --env-file .env.qa pull
-   ./scripts/e2e-preflight.sh qa
-   docker compose -p coach-web-qa -f compose.yaml -f compose.qa.yml --env-file .env.qa up -d
-   ```
-   The pre-flight tears its lane down on exit, so the final `up -d` is what leaves the lane serving.
+1. **Staging validation** (release candidate on trunk `main`): dispatch the deploy workflow on `main` with `environment=qa` and record the run URL plus the PO-approved immutable image digests on #541 before starting a lane.
 
-   **Intervals.icu CRUD gate** (pre-release, #311): with the lane serving, prove the full
-   event write path through the coach-mcp sidecar — the gate creates, reads, updates and
-   deletes one unmistakably-marked, future-dated (+7 days) test event via the sidecar's MCP
-   tools (never direct Intervals.icu API calls), guarantees the delete even when a
-   mid-lifecycle step fails, and fails loudly if an orphan test event remains. The
-   `INTERVALS_API_KEY` stays inside the sidecar; the script needs no secret:
-   ```bash
-   docker run --rm --network coach-web-qa_coach-net \
-       -v "$PWD:/workspace:ro" --entrypoint python \
-       ghcr.io/fpittelo/coach-web:qa \
-       /workspace/scripts/verify_icu_crud.py --mcp-url http://coach-mcp:8000/sse
-   ```
-   Expected output — one evidence line per lifecycle step, all `PASS`, exit code `0`:
-   ```
-   PASS create: event id=145755481
-   PASS read: fields match (name, date)
-   PASS update: title set to 'COACH-WEB RELEASE GATE — 2026-10-25 [UPDATED]'
-   PASS read-after-update: fields match (name, date)
-   PASS delete: event id=145755481
-   PASS absent: event id=145755481 not listed
-   GATE PASS
-   ```
-   Any `FAIL` line (or exit code `1`) blocks the release. On `FAIL absent: orphan event
-   id=... still listed` the test event is still on the calendar — delete it manually in
-   Intervals.icu (title prefix `COACH-WEB RELEASE GATE — `) before re-running. On
-   `FAIL create:`/`FAIL connect:` the sidecar is unreachable or its upstream is failing —
-   check `docker compose -p coach-web-qa -f compose.yaml -f compose.qa.yml --env-file .env.qa ps`
-   and the sidecar healthcheck, then re-run. The same command shape runs against any lane
-   (dev: `--network coach-web-dev_coach-net` with the `:dev` image).
+   **Authorized QA execution paths:**
+   - **Docker environments:** `./scripts/e2e-preflight.sh qa` and the Docker Compose commands remain available only where Docker is installed and the normal release approvals have been obtained.
+   - **Rootless Podman manual exception:** use only the [Standard rootless Podman manual QA runbook](qa-standard-podman-runbook.md), including its Appendix A transient secret-checker source. This path requires the prior PO + cyber-approved #541 AC2 manual-exception amendment and PO-accepted/indexed MADR-0046 **before use**. Do not substitute the mutable `ghcr.io/fpittelo/coach-web:qa` tag or a repository-root CRUD mount: the runbook uses a local approved-digest Compose override and mounts only `scripts/` read-only.
+
+   The Podman runbook preserves every QA gate: provider and env-file trust, required-secret strength and lane-distinctness, approved image identity before and after startup, complete project enumeration, the bounded 180-second health wait, desired/effective port maps and actual host listener, HTTP health and SPA, authenticated CRUD, independent marked-event absence, and final resource cleanup. Any failed, missing, or ambiguous gate or evidence blocks tagging.
+
+   **Intervals.icu CRUD gate** (pre-release, #311): the runbook’s exact `podman run` command proves CREATE → READ → UPDATE → READ-after-update → DELETE → ABSENT through the sidecar’s MCP tools, never direct Intervals.icu API calls. The marked event is future-dated (+7 days), cleanup is attempted in `finally`, and the PO independently proves absence after every pass, failure, or interruption (including SIGKILL). `INTERVALS_API_KEY` stays inside the sidecar. The narrow fix and its tests are implemented in commit `137df03472675de3dec623777ea01cc17c597e35` and included in this PR. PO accepted MADR-0046 on 2026-12-25; manual CRUD remains blocked until MADR indexing, final cyber approval, and final review/merge are complete, and tagging remains blocked until runtime evidence is complete. After the pre-use gates, `COACH_MCP_AUTH_TOKEN` is injected only as the named variable `COACH_MCP_AUTH_TOKEN` from the PO’s silent local shell—never as an inline value, complete env file, or evidence. The runner mounts only `"$PWD/scripts:/workspace/scripts:ro"`, never the repository root or `.env.qa`. Share only fixed PASS/FAIL attestations, never event payloads, tokens, raw inspect output, or personal data.
 2. **Release** (requires the single @fpittelo approval per release): tag `vX.Y.Z` on `main`. CI builds and pushes `:prod`, `:latest`, and the `vX.Y.Z` tag. **The rollout is then automatic** (MADR-0024) — verify it landed:
    ```bash
    systemctl --user list-timers coach-web-update.timer
@@ -467,6 +443,8 @@ The v0.8.0 release is gated on **all** of the following. No release tag may be c
 | 3 | **Manual E2E checklist signed off** — OIDC login → agent chat → tool calls → plan approval on the prod lane | @fpittelo | [`docs/e2e-checklist.md`](e2e-checklist.md), signed in the release issue |
 | 4 | **Security audit report** — STRIDE + nLPD review recorded in the #113 closing comment | @cyber-security | Issue #113 closing comment |
 
+> **Current releases:** use the authorized QA execution paths in the Release Runbook above. The v0.8.0 checklist is historical and does not authorize bypassing the current Podman manual-exception approvals or any current gate.
+>
 > The trivy gate is **not** weakened to pass: a HIGH/CRITICAL finding is a real release blocker. If the base image carries an unfixed HIGH/CRITICAL, it is reported and triaged, not suppressed.
 
 ---
