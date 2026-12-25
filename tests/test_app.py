@@ -1,5 +1,6 @@
 """Tests for the Coach Web FastAPI application factory, healthcheck and static serving."""
 
+import re
 import sqlite3
 from collections.abc import AsyncIterator, Sequence
 from datetime import date
@@ -36,6 +37,19 @@ EXPECTED_CSP_POLICY = (
     "connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; "
     "form-action 'self'"
 )
+
+GITHUB_LANDING_HREF = "https://github.com/fpittelo/coach-web"
+GITHUB_LANDING_ANCHOR = f'href="{GITHUB_LANDING_HREF}"'
+
+
+def _strip_github_landing_navigation(html: str) -> str:
+    """Remove the one approved GitHub navigation href before external-URL checks.
+
+    The landing page may carry exactly this user-initiated repository link
+    (#534); every other external URL stays prohibited.
+    """
+    assert html.count(GITHUB_LANDING_ANCHOR) == 1
+    return html.replace(GITHUB_LANDING_ANCHOR, "", 1)
 
 
 class _CspProbeAgent:
@@ -266,7 +280,7 @@ class TestLandingPage:
         assert html.count(self.SIGNIN_CTA) == 1
         assert "/auth/logout" not in html
         assert "http://" not in html
-        assert "https://" not in html
+        assert "https://" not in _strip_github_landing_navigation(html)
 
     def test_landing_page_loads_only_local_assets(self) -> None:
         """AC1/security: landing assets reference nothing but same-origin files.
@@ -278,9 +292,10 @@ class TestLandingPage:
         html = (STATIC_DIR / "landing.html").read_text(encoding="utf-8")
         css = (STATIC_DIR / "landing.css").read_text(encoding="utf-8")
 
-        for asset in (html, css):
-            assert "http://" not in asset
-            assert "https://" not in asset
+        assert "http://" not in html
+        assert "https://" not in _strip_github_landing_navigation(html)
+        assert "http://" not in css
+        assert "https://" not in css
         assert "<script" not in html.lower()
         assert "@import" not in css.lower()
         assert 'href="/static/landing.css"' in html
@@ -420,6 +435,68 @@ class TestLandingAssets:
 
         assert "@media (min-width:" in css
         assert "@media (max-width:" not in css
+
+
+class TestLandingGitHubLink:
+    """Issue #534: singular, accessible, privacy-preserving GitHub header link."""
+
+    def _html(self) -> str:
+        return (STATIC_DIR / "landing.html").read_text(encoding="utf-8")
+
+    def _css(self) -> str:
+        return (STATIC_DIR / "landing.css").read_text(encoding="utf-8")
+
+    def _anchor(self) -> str:
+        html = self._html()
+        assert html.count(GITHUB_LANDING_ANCHOR) == 1
+        assert html.count("https://github.com") == 1
+        match = re.search(
+            rf'<a\b[^>]*href="{re.escape(GITHUB_LANDING_HREF)}"[^>]*>.*?</a>',
+            html,
+            re.DOTALL,
+        )
+        assert match is not None
+        return match.group(0)
+
+    def test_header_has_exactly_one_same_tab_github_link(self) -> None:
+        """AC1: one exact repository href in the shared header, no new tab."""
+        html = self._html()
+        header = html[html.index('<header class="site-header">') : html.index("</header>")]
+
+        assert header.count(GITHUB_LANDING_ANCHOR) == 1
+        assert len(re.findall(r"<a\b", html)) == 4  # GitHub + Sign in + 2 legal links
+        anchor = self._anchor()
+        assert 'target="' not in anchor
+        assert 'role="button"' not in anchor
+
+    def test_link_is_named_and_its_inline_svg_is_hidden(self) -> None:
+        """AC2: accessible name on the anchor; inline SVG hidden from AT."""
+        anchor = self._anchor()
+
+        assert 'aria-label="Coach Web on GitHub"' in anchor
+        assert 'referrerpolicy="no-referrer"' in anchor
+        assert "<svg" in anchor
+        assert 'aria-hidden="true"' in anchor
+        assert 'focusable="false"' in anchor
+        assert "<img" not in anchor
+        assert "src=" not in anchor
+
+    def test_focus_ring_and_responsive_header_use_existing_tokens(self) -> None:
+        """AC2: visible :focus-visible ring; header splits brand and link."""
+        css = self._css()
+
+        focus = re.search(r"\.github-link:focus-visible\s*\{([^}]*)\}", css)
+        assert focus is not None
+        focus_block = focus.group(1)
+        assert "outline:" in focus_block
+        assert "var(--ink)" in focus_block
+
+        header = re.search(r"\.site-header\s*\{([^}]*)\}", css)
+        assert header is not None
+        header_block = header.group(1)
+        assert "display: flex" in header_block
+        assert "justify-content: space-between" in header_block
+        assert "gap:" in header_block
 
 
 class TestPublicLegalPages:

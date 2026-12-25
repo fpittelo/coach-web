@@ -51,6 +51,8 @@ body {
 .site-header {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
   padding: var(--space-4) var(--space-5);
   border-bottom: 1px solid var(--line);
 }
@@ -75,6 +77,31 @@ body {
   width: 1.75rem;
   height: 1.75rem;
   color: var(--accent);
+}
+
+.github-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  padding: var(--space-1);
+  border-radius: var(--radius);
+  color: var(--muted);
+}
+
+.github-link:hover {
+  color: var(--ink);
+}
+
+.github-link:focus-visible {
+  outline: 3px solid var(--ink);
+  outline-offset: 3px;
+}
+
+.github-link__icon {
+  display: block;
+  width: 1.5rem;
+  height: 1.5rem;
 }
 
 main {
