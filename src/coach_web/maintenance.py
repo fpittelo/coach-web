@@ -28,10 +28,13 @@ purge-conversations> …`` — see ``docs/admin_guide.md`` for the runbook.
 
 import argparse
 import asyncio
+import contextlib
+import logging
 import os
 import sqlite3
 import sys
 import tempfile
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -43,10 +46,20 @@ from coach_web.conversation import PurgeCounts, purge_expired
 from coach_web.db import build_db_engine, build_session_factory
 from coach_web.debrief import resolve_data_encryption_key
 from coach_web.errors import EncryptionUnavailableError
-from coach_web.snapshot import SnapshotError, SnapshotStore, publish_snapshot_once
+from coach_web.snapshot import (
+    SnapshotCoordinator,
+    SnapshotError,
+    SnapshotStore,
+    publish_snapshot_once,
+)
+
+logger = logging.getLogger(__name__)
 
 _BACKUP_SUFFIX = ".backup"
 """Suffix appended to the default backup artifact path."""
+
+PURGE_INTERVAL_SECONDS = 24 * 60 * 60
+"""In-app conversation retention sweep interval (#548): once at startup, then daily."""
 
 
 def _backup_key() -> bytes:
@@ -156,27 +169,33 @@ def restore_database(backup_path: str, output_path: str, key: bytes) -> None:
         raise
 
 
-def purge_conversations(
+async def sweep_expired_conversations(
     db_path: str,
     *,
     settings: Settings | None = None,
     store: SnapshotStore | None = None,
+    publish_snapshot: Callable[[], Awaitable[object]] | None = None,
 ) -> PurgeCounts:
-    """Run the MADR-0025 C6 conversation retention sweep (#348).
+    """Shared MADR-0025 C6 conversation retention sweep (#348, #548).
 
-    Deletes raw messages past the message window and inactive threads past
-    the thread window (both windows from Settings, defaults 90 d / 365 d)
-    and returns the deleted counts — COUNTS ONLY, never content (C3: the
-    sweep is a pure DELETE, it never reads ``content_encrypted`` or
-    ``summary_encrypted``, so no key is needed and no plaintext path
-    exists). The sweep is idempotent.
+    The ONE purge core consumed by both the maintenance CLI wrapper
+    (:func:`purge_conversations`) and the lifespan retention task
+    (:class:`ConversationRetentionCoordinator`). Deletes raw messages past
+    the message window and inactive threads past the thread window (both
+    windows from Settings, defaults 90 d / 365 d) and returns the deleted
+    counts — COUNTS ONLY, never content (C3: the sweep is a pure DELETE, it
+    never reads ``content_encrypted`` or ``summary_encrypted``, so no key is
+    needed and no plaintext path exists). The sweep is idempotent.
 
     **Durable store (MADR-0032 C5, #417):** when the snapshot bucket is
     configured AND the sweep deleted rows, the compacted encrypted snapshot
     is republished immediately (``VACUUM INTO`` reclaims the free pages the
     deletes left behind), so purged content cannot survive in the live GCS
     object. A publication failure propagates — the sweep fails closed rather
-    than reporting a purge that is not durable.
+    than reporting a purge that is not durable. ``publish_snapshot`` lets the
+    in-app task route the republish through the live
+    :class:`~coach_web.snapshot.SnapshotCoordinator` (preserving its tracked
+    generation); absent, :func:`publish_snapshot_once` is used (CLI path).
 
     **Live-DB only (C6):** previously-taken encrypted backups retain the
     ciphertext of purged/expired content until they age out of backup
@@ -190,28 +209,115 @@ def purge_conversations(
     if not Path(db_path).is_file():
         raise FileNotFoundError(f"database not found: {db_path} — nothing to purge")
     resolved = settings or get_settings()
-
-    async def _sweep() -> PurgeCounts:
-        engine = build_db_engine(db_path)
-        try:
-            factory = build_session_factory(engine)
-            async with factory() as session:
-                counts = await purge_expired(
-                    session,
-                    now=datetime.now(UTC),
-                    message_retention_days=resolved.CONVERSATION_MESSAGE_RETENTION_DAYS,
-                    thread_retention_days=resolved.CONVERSATION_THREAD_RETENTION_DAYS,
-                )
-        finally:
-            await engine.dispose()
-        if (counts.messages_deleted or counts.threads_deleted) and resolved.COACH_SNAPSHOT_BUCKET:
-            # C5: opportunistically republish the compacted snapshot right
-            # away — the deletes must not outlive the sweep in the live
-            # durable object.
+    engine = build_db_engine(db_path)
+    try:
+        factory = build_session_factory(engine)
+        async with factory() as session:
+            counts = await purge_expired(
+                session,
+                now=datetime.now(UTC),
+                message_retention_days=resolved.CONVERSATION_MESSAGE_RETENTION_DAYS,
+                thread_retention_days=resolved.CONVERSATION_THREAD_RETENTION_DAYS,
+            )
+    finally:
+        await engine.dispose()
+    if (counts.messages_deleted or counts.threads_deleted) and resolved.COACH_SNAPSHOT_BUCKET:
+        # C5: opportunistically republish the compacted snapshot right away —
+        # the deletes must not outlive the sweep in the live durable object.
+        if publish_snapshot is not None:
+            await publish_snapshot()
+        else:
             await publish_snapshot_once(resolved, store=store)
-        return counts
+    return counts
 
-    return asyncio.run(_sweep())
+
+def purge_conversations(
+    db_path: str,
+    *,
+    settings: Settings | None = None,
+    store: SnapshotStore | None = None,
+) -> PurgeCounts:
+    """CLI wrapper around :func:`sweep_expired_conversations` (#348, #548)."""
+    return asyncio.run(sweep_expired_conversations(db_path, settings=settings, store=store))
+
+
+class ConversationRetentionCoordinator:
+    """In-app daily conversation retention sweep (MADR-0025 C6, #548).
+
+    Started by the app lifespan: runs :func:`sweep_expired_conversations`
+    once at startup (inside the background task, never blocking readiness)
+    and then every :data:`PURGE_INTERVAL_SECONDS` (24 h). Failures are
+    logged as the exception class name only (#371 redaction contract) and
+    never crash the app; the next interval still runs. ``stop()`` cancels
+    and awaits the task cleanly on shutdown.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        store: SnapshotStore | None = None,
+        snapshot_coordinator: SnapshotCoordinator | None = None,
+        interval_seconds: float = PURGE_INTERVAL_SECONDS,
+    ) -> None:
+        self._settings = settings
+        self._store = store
+        self._snapshot_coordinator = snapshot_coordinator
+        self._interval_seconds = interval_seconds
+        self._task: asyncio.Task[None] | None = None
+
+    @property
+    def running(self) -> bool:
+        """Whether the background retention task is currently scheduled."""
+        return self._task is not None and not self._task.done()
+
+    async def start(self) -> None:
+        """Start the background sweep loop once (idempotent while running)."""
+        if self._task is None or self._task.done():
+            self._task = asyncio.get_running_loop().create_task(self._loop())
+
+    async def stop(self) -> None:
+        """Cancel the background task and await its termination."""
+        task = self._task
+        self._task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    async def _loop(self) -> None:
+        while True:
+            await self._run_sweep()
+            await asyncio.sleep(self._interval_seconds)
+
+    async def _run_sweep(self) -> None:
+        try:
+            counts = await sweep_expired_conversations(
+                self._settings.COACH_DB_PATH,
+                settings=self._settings,
+                store=self._store,
+                publish_snapshot=(
+                    self._publish_via_coordinator if self._snapshot_coordinator else None
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001 - fail-safe boundary, never crash the app
+            # #371: exception CLASS NAME only — never message, SQL or content.
+            logger.warning("Conversation retention sweep failed (%s)", type(exc).__name__)
+            return
+        if counts.messages_deleted or counts.threads_deleted:
+            logger.info(
+                "Conversation retention sweep purged %d message(s) and %d thread(s)",
+                counts.messages_deleted,
+                counts.threads_deleted,
+            )
+
+    async def _publish_via_coordinator(self) -> None:
+        coordinator = self._snapshot_coordinator
+        if coordinator is None:
+            await publish_snapshot_once(self._settings, store=self._store)
+            return
+        if not await coordinator.publish_now():
+            raise SnapshotError("snapshot publication failed")
 
 
 def main(argv: list[str] | None = None) -> int:
