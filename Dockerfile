@@ -13,14 +13,16 @@ WORKDIR /app
 COPY pyproject.toml README.md ./
 COPY src/ ./src/
 
-# certifi floor guard (#530, CVE-2026-144304 / GHSA-6q48-6c7w-9gw2): the
+# certifi floor guard (#530, CVE-2026-144304 / GHSA-6q48-6c7w-9gw2; #533): the
 # Dockerfile installs the built wheel without consuming uv.lock, so fail the
 # build closed if pip ever resolves a certifi below 2026.10.19 (httpx's default
 # trust store is certifi.where(); 2026.7.22 bundled the revoked emSign root).
+# The explicit non-assert guard survives PYTHONOPTIMIZE=1 and inspects the
+# installed distribution in the target directory.
 RUN pip install --no-cache-dir build && \
     python -m build --wheel && \
     pip install --no-cache-dir --target=/install/wheels dist/*.whl && \
-    PYTHONPATH=/install/wheels python -c 'import importlib.metadata as m; ver = m.version("certifi"); assert tuple(int(p) for p in ver.split(".")[:3]) >= (2026, 10, 19), "certifi " + ver + " below CVE-2026-144304 floor 2026.10.19"; print("certifi", ver)'
+    PYTHONPATH=/install/wheels python -m coach_web.trust_guard version --site-packages /install/wheels
 
 # --- Runtime stage ---
 FROM python:3.12-slim AS runtime
@@ -83,6 +85,12 @@ COPY --from=builder --chown=coach-web:coach-web /app/src /app/src
 
 ENV PATH="/app/site-packages/bin:${PATH}" \
     PYTHONPATH="/app/src:/app/site-packages:${PYTHONPATH}"
+
+# Runtime certifi floor guard and built-image trust-store probe (#533): this
+# runs after the builder site-packages copy and inspects the shipped certifi
+# distribution plus the runtime system store used by httpx2/truststore.
+RUN python -m coach_web.trust_guard version --site-packages /app/site-packages && \
+    python -m coach_web.trust_guard probe --site-packages /app/site-packages
 
 USER coach-web:coach-web
 

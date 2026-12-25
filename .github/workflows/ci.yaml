@@ -160,6 +160,11 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Run built-image trust-store probe (#533)
+        run: >-
+          docker run --rm --entrypoint python coach-web:scan
+          -m coach_web.trust_guard probe --site-packages /app/site-packages
+
       # Release gate (AC3, #113): fail on HIGH/CRITICAL OS/library CVEs.
       # LOW/MEDIUM are reported in the table but do not fail the job.
       # No ignore-unfixed: an unfixed HIGH/CRITICAL is still a real finding.
