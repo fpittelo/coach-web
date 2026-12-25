@@ -17,17 +17,17 @@ Safety (issue #311 AC2):
 The script holds no secrets: the ``INTERVALS_API_KEY`` lives in the sidecar's
 environment and is never logged or echoed here.
 
-Usage (inside the lane's compose network — the sidecar has no host port):
-
-    docker run --rm --network coach-web-dev_coach-net \
-        -v "$PWD:/workspace:ro" --entrypoint python \
-        ghcr.io/fpittelo/coach-web:dev \
-        /workspace/scripts/verify_icu_crud.py --mcp-url http://coach-mcp:8000/sse
+Usage: see ``docs/qa-standard-podman-runbook.md`` for the approved QA
+invocation. The runner uses the validated QA network and approved immutable
+web image ID, mounts only ``$PWD/scripts:/workspace/scripts:ro``, and receives
+only the named ``COACH_MCP_AUTH_TOKEN`` variable. Never mount the repository
+root, supply an env file/inline secret, or use a mutable image tag.
 """
 
 import argparse
 import asyncio
 import json
+import os
 import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -355,7 +355,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 async def _execute(url: str, plan: GatePlan) -> GateResult:
     """Connect to the sidecar, run the gate, and always disconnect."""
-    sidecar = McpSidecar(MCPClient(url))
+    auth_token = os.environ.get("COACH_MCP_AUTH_TOKEN") or None
+    sidecar = McpSidecar(MCPClient(url, auth_token=auth_token))
     try:
         await sidecar.connect()
     except MCPConnectionError as exc:

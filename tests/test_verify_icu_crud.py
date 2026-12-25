@@ -340,6 +340,104 @@ class TestMcpSidecarAdapter:
         assert stub.calls[0][1] == {"params": {"event_id": "5", "response_format": "json"}}
 
 
+def _install_fake_client(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Replace MCPClient with a recording fake and return its instances."""
+    created: list[Any] = []
+
+    class FakeClient:
+        """Client double recording the forwarded URL and auth token."""
+
+        def __init__(self, url: str, auth_token: str | None = None) -> None:
+            self.url = url
+            self.auth_token = auth_token
+            self.connected = False
+            self.closed = False
+            created.append(self)
+
+        async def connect(self) -> None:
+            """Record a successful connection."""
+            self.connected = True
+
+        async def close(self) -> None:
+            """Record a close."""
+            self.closed = True
+
+    monkeypatch.setattr(GATE, "MCPClient", FakeClient)
+    return created
+
+
+def _install_fake_run_gate(
+    monkeypatch: pytest.MonkeyPatch,
+    lines: list[str],
+    *,
+    passed: bool = True,
+) -> None:
+    """Replace run_gate with a deterministic fake lifecycle."""
+
+    async def fake_run_gate(sidecar: Any, plan: Any) -> Any:
+        return GATE.GateResult(passed=passed, lines=lines)
+
+    monkeypatch.setattr(GATE, "run_gate", fake_run_gate)
+
+
+class TestAuthTokenForwarding:
+    """COACH_MCP_AUTH_TOKEN forwarding without exposing the token."""
+
+    async def test_set_token_is_forwarded_unchanged(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A set token reaches MCPClient.auth_token unchanged."""
+        sentinel = "dummy-token-sentinel-123"
+        monkeypatch.setenv("COACH_MCP_AUTH_TOKEN", sentinel)
+        clients = _install_fake_client(monkeypatch)
+        _install_fake_run_gate(monkeypatch, ["PASS create: event id=1"])
+
+        result = await GATE._execute("http://sidecar:8000/sse", _plan())
+
+        assert result.passed is True
+        assert len(clients) == 1
+        assert clients[0].url == "http://sidecar:8000/sse"
+        assert clients[0].auth_token == sentinel
+        assert clients[0].connected is True
+        assert clients[0].closed is True
+
+    @pytest.mark.parametrize("token", [None, ""])
+    async def test_unset_or_empty_token_preserves_unauthenticated_mode(
+        self, monkeypatch: pytest.MonkeyPatch, token: str | None
+    ) -> None:
+        """Unset or empty token keeps the optional unauthenticated dev mode."""
+        if token is None:
+            monkeypatch.delenv("COACH_MCP_AUTH_TOKEN", raising=False)
+        else:
+            monkeypatch.setenv("COACH_MCP_AUTH_TOKEN", token)
+        clients = _install_fake_client(monkeypatch)
+        _install_fake_run_gate(monkeypatch, ["PASS create: event id=1"])
+
+        result = await GATE._execute("http://sidecar:8000/sse", _plan())
+
+        assert result.passed is True
+        assert clients[0].auth_token is None
+
+    def test_token_never_appears_in_output_evidence_or_logs(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """The dummy sentinel never leaks into CLI output, evidence, or logs."""
+        sentinel = "dummy-token-sentinel-123"
+        monkeypatch.setenv("COACH_MCP_AUTH_TOKEN", sentinel)
+        _install_fake_client(monkeypatch)
+        evidence = ["FAIL connect: transport error"]
+        _install_fake_run_gate(monkeypatch, evidence, passed=False)
+
+        exit_code = GATE.main(["--mcp-url", "http://sidecar:8000/sse"])
+
+        captured = capsys.readouterr()
+        logs = "\n".join(record.getMessage() for record in caplog.records)
+        combined = "\n".join([captured.out, captured.err, logs, *evidence])
+        assert exit_code == 1
+        assert sentinel not in combined
+
+
 class TestCli:
     """The command-line surface."""
 
