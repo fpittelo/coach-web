@@ -8,7 +8,9 @@ All GCS traffic is faked through the injectable ``SnapshotStore`` — zero netwo
 
 from __future__ import annotations
 
+import asyncio
 import json
+import sqlite3
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,16 +23,18 @@ from coach_web.app import PURGE_DURABLE_STORAGE_DETAIL, create_app
 from coach_web.config import Settings
 from coach_web.conversation import create_thread
 from coach_web.db import build_db_engine, build_session_factory
+from coach_web.maintenance import ConversationRetentionCoordinator
 from coach_web.microcycle import PlanDraftRow
 from coach_web.snapshot import (
     BootState,
     SnapshotCoordinator,
     SnapshotStateError,
     SnapshotUnavailable,
+    read_boot_state,
     write_boot_state,
 )
 from tests.conftest import TEST_DATA_ENCRYPTION_KEY
-from tests.test_snapshot import BUCKET, OBJECT, FakeStore
+from tests.test_snapshot import BUCKET, OBJECT, FakeStore, GenerationGuardedStore
 from tests.test_week_api import WeekHub, _raw_week
 
 KEY = TEST_DATA_ENCRYPTION_KEY
@@ -244,6 +248,38 @@ class TestSynchronousPurge:
         assert response.status_code == 200
         assert response.json() == {"threads_deleted": 1, "messages_deleted": 0}
         assert store.calls == []
+
+
+class TestRetentionTaskRepublish:
+    """The in-app retention sweep republishes through the live coordinator (#548)."""
+
+    def test_retention_sweep_publishes_through_live_coordinator(self, migrated_db: Path) -> None:
+        """The coordinator's generation advances with the sweep republish (no 412)."""
+        seed_thread(migrated_db)
+        with sqlite3.connect(migrated_db) as conn:
+            conn.execute(
+                "UPDATE conversation_threads SET started_at = ?, last_active_at = ?",
+                ("2000-01-01T00:00:00+00:00", "2000-01-01T00:00:00+00:00"),
+            )
+            conn.commit()
+        write_boot_state(migrated_db, BootState(generation=0, publish_enabled=True))
+        store = GenerationGuardedStore(generation=0)
+        settings = make_settings(migrated_db)
+        coordinator = SnapshotCoordinator(settings, store=store)
+        retention = ConversationRetentionCoordinator(
+            settings, snapshot_coordinator=coordinator, interval_seconds=60.0
+        )
+
+        async def _run() -> None:
+            await coordinator.start()
+            await retention._run_sweep()
+
+        asyncio.run(_run())
+
+        assert len(store.uploads) == 1
+        assert store.uploads[0][1] == 0
+        assert coordinator.generation == 1
+        assert read_boot_state(migrated_db) == BootState(generation=1, publish_enabled=True)
 
 
 class TestMutationNotifications:

@@ -15,16 +15,27 @@ Pins the retention half of the persistence slice:
   key needed, no plaintext path exists).
 """
 
+import asyncio
+import logging
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from alembic import command
+from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
-from coach_web.config import get_settings
+from coach_web import maintenance as maintenance_module
+from coach_web.app import create_app
+from coach_web.config import Settings, get_settings
 from coach_web.conversation import PurgeCounts, purge_expired
-from coach_web.maintenance import main
+from coach_web.maintenance import (
+    ConversationRetentionCoordinator,
+    main,
+    sweep_expired_conversations,
+)
 from tests.conftest import alembic_config  # noqa: I001
 
 NOW = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
@@ -73,18 +84,38 @@ def _seed_message(
     content: str = CONTENT_MARKER,
     seq: int = 1,
     athlete_id: int = 1,
+    created_at: str | None = None,
 ) -> int:
     """Insert one backdated message row (plaintext marker — purge never decrypts)."""
+    timestamp = created_at if created_at is not None else _iso(created_days_ago)
     with _connect(db_path) as conn:
         cursor = conn.execute(
             "INSERT INTO conversation_messages "
             "(thread_id, athlete_id, role, content_encrypted, seq, created_at) "
             "VALUES (?, ?, 'user', ?, ?, ?)",
-            (thread_id, athlete_id, content, seq, _iso(created_days_ago)),
+            (thread_id, athlete_id, content, seq, timestamp),
         )
         conn.commit()
         assert cursor.lastrowid is not None
         return int(cursor.lastrowid)
+
+
+def _relative_iso(delta_days: int) -> str:
+    """Return the wall clock shifted by *delta_days* (shared-core wall-clock tests)."""
+    return (datetime.now(UTC) - timedelta(days=delta_days)).isoformat()
+
+
+def _message_ids(db_path: Path) -> list[int]:
+    """Return the remaining conversation_messages ids in ascending order."""
+    with _connect(db_path) as conn:
+        rows = conn.execute("SELECT id FROM conversation_messages ORDER BY id").fetchall()
+    return [int(row[0]) for row in rows]
+
+
+def _copy_db(source: Path, destination: Path) -> None:
+    """Copy a SQLite database (safe across WAL) to *destination*."""
+    with closing(sqlite3.connect(source)) as src, closing(sqlite3.connect(destination)) as dst:
+        src.backup(dst)
 
 
 def _seed_summary(db_path: Path, *, thread_id: int) -> None:
@@ -345,3 +376,152 @@ class TestRetentionSettings:
         settings = get_settings()
         assert settings.CONVERSATION_MESSAGE_RETENTION_DAYS == 30
         assert settings.CONVERSATION_THREAD_RETENTION_DAYS == 100
+
+    @pytest.mark.parametrize(
+        "field", ["CONVERSATION_MESSAGE_RETENTION_DAYS", "CONVERSATION_THREAD_RETENTION_DAYS"]
+    )
+    @pytest.mark.parametrize("value", [0, -1])
+    def test_windows_must_be_positive(
+        self, field: str, value: int, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """AC2 (#548): zero/negative retention windows are rejected at load."""
+        monkeypatch.setenv(field, str(value))
+
+        with pytest.raises(ValidationError):
+            Settings()
+
+
+class TestSharedPurgeCore:
+    """The CLI wrapper and the lifespan task share ONE purge core (#548 AC1/AC4)."""
+
+    async def test_shared_core_keeps_day_89_and_purges_day_91(self, migrated_db: Path) -> None:
+        """AC4(a): strict cutoff — 89 d kept, 91 d purged."""
+        thread_id = _seed_thread(migrated_db, last_active_days_ago=0)
+        kept_id = _seed_message(
+            migrated_db,
+            thread_id=thread_id,
+            created_days_ago=0,
+            seq=1,
+            created_at=_relative_iso(89),
+        )
+        purged_id = _seed_message(
+            migrated_db,
+            thread_id=thread_id,
+            created_days_ago=0,
+            seq=2,
+            created_at=_relative_iso(91),
+        )
+        settings = Settings(
+            COACH_DB_PATH=str(migrated_db),
+            COACH_SNAPSHOT_BUCKET="",
+            TRUSTED_HOSTS=["testserver"],
+        )
+
+        counts = await sweep_expired_conversations(str(migrated_db), settings=settings)
+
+        assert counts == PurgeCounts(messages_deleted=1, threads_deleted=0)
+        assert _message_ids(migrated_db) == [kept_id]
+        assert purged_id not in _message_ids(migrated_db)
+
+    def test_cli_and_task_paths_purge_identically(
+        self,
+        migrated_db: Path,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        """AC4(c): same counts and same deleted rows through CLI and task."""
+        task_db = tmp_path / "task.db"
+        cli_db = tmp_path / "cli.db"
+        _copy_db(migrated_db, task_db)
+        _copy_db(migrated_db, cli_db)
+        for db_file in (task_db, cli_db):
+            thread_id = _seed_thread(db_file, last_active_days_ago=0)
+            _seed_message(
+                db_file,
+                thread_id=thread_id,
+                created_days_ago=0,
+                seq=1,
+                created_at=_relative_iso(89),
+            )
+            _seed_message(
+                db_file,
+                thread_id=thread_id,
+                created_days_ago=0,
+                seq=2,
+                created_at=_relative_iso(91),
+            )
+
+        monkeypatch.setenv("COACH_DB_PATH", str(cli_db))
+        get_settings.cache_clear()
+        assert main(["purge-conversations"]) == 0
+        assert "Purged 1 message(s) and 0 thread(s)" in capsys.readouterr().out
+
+        settings = Settings(
+            COACH_DB_PATH=str(task_db),
+            COACH_SNAPSHOT_BUCKET="",
+            TRUSTED_HOSTS=["testserver"],
+        )
+        coordinator = ConversationRetentionCoordinator(settings, interval_seconds=60.0)
+        asyncio.run(coordinator._run_sweep())
+
+        assert _row_counts(task_db) == _row_counts(cli_db)
+        assert _message_ids(task_db) == _message_ids(cli_db)
+
+
+class TestRetentionLifespanTask:
+    """Lifespan wiring, failure redaction and clean cancellation (#548 AC3/AC4(b))."""
+
+    def test_lifespan_starts_and_stops_the_task(self, migrated_db: Path) -> None:
+        """AC4(b): the lifespan starts the task and cancels it cleanly on exit."""
+        settings = Settings(
+            COACH_DB_PATH=str(migrated_db),
+            COACH_SNAPSHOT_BUCKET="",
+            TRUSTED_HOSTS=["testserver"],
+        )
+        app = create_app(settings)
+
+        with TestClient(app) as client:
+            coordinator = app.state.retention_coordinator
+            assert isinstance(coordinator, ConversationRetentionCoordinator)
+            assert coordinator.running is True
+            assert client.get("/health").status_code == 200
+
+        assert coordinator.running is False
+
+    async def test_failure_logs_class_name_only_and_next_interval_runs(
+        self,
+        migrated_db: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """AC3: redacted class-only warning, loop survives and retries."""
+        starts = 0
+        second_started = asyncio.Event()
+
+        async def failing_sweep(*args: object, **kwargs: object) -> PurgeCounts:
+            nonlocal starts
+            starts += 1
+            if starts == 1:
+                raise RuntimeError(f"BOOM {CONTENT_MARKER}")
+            second_started.set()
+            return PurgeCounts(messages_deleted=0, threads_deleted=0)
+
+        monkeypatch.setattr(maintenance_module, "sweep_expired_conversations", failing_sweep)
+        settings = Settings(
+            COACH_DB_PATH=str(migrated_db),
+            COACH_SNAPSHOT_BUCKET="",
+            TRUSTED_HOSTS=["testserver"],
+        )
+        coordinator = ConversationRetentionCoordinator(settings, interval_seconds=0.01)
+
+        with caplog.at_level(logging.WARNING, logger="coach_web.maintenance"):
+            await coordinator.start()
+            await asyncio.wait_for(second_started.wait(), timeout=1.0)
+            await coordinator.stop()
+
+        blob = "\n".join(record.getMessage() for record in caplog.records)
+        assert starts >= 2
+        assert "RuntimeError" in blob
+        assert CONTENT_MARKER not in blob
+        assert coordinator.running is False

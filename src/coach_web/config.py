@@ -150,21 +150,23 @@ class Settings(BaseSettings):
     ``{code, message}`` vocabulary (#189); there is NO plaintext fallback.
     """
 
-    CONVERSATION_MESSAGE_RETENTION_DAYS: int = 90
+    CONVERSATION_MESSAGE_RETENTION_DAYS: int = Field(default=90, gt=0)
     """Raw conversation messages older than this are purged (MADR-0025 C6, #348).
 
     Bounded retention is a privacy feature: raw turns age out of every
     thread (the stored summary layer is what survives). Configurable per
-    lane; the ``maintenance purge-conversations`` sweep consumes it.
+    lane (positive integer, validated at load — #548); the CLI sweep and the
+    lifespan retention task consume it.
     """
 
-    CONVERSATION_THREAD_RETENTION_DAYS: int = 365
+    CONVERSATION_THREAD_RETENTION_DAYS: int = Field(default=365, gt=0)
     """Threads inactive longer than this are purged (MADR-0025 C6, #348).
 
     "Inactive" covers both shapes: archived threads (``last_active_at``
     freezes at archive time) and active-but-stale threads. The FK CASCADE
     removes the thread's remaining messages with it. Configurable per
-    lane; the ``maintenance purge-conversations`` sweep consumes it.
+    lane (positive integer, validated at load — #548); the CLI sweep and the
+    lifespan retention task consume it.
     """
 
     MEMORY_CONTEXT_MAX_CHARS: int = 200_000

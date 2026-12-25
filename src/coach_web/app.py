@@ -130,6 +130,7 @@ from coach_web.errors import (
     settings_reason_from_errors,
     settings_reason_payload,
 )
+from coach_web.maintenance import ConversationRetentionCoordinator
 from coach_web.mcp_hub import MCPClientHub, MCPHubError
 from coach_web.microcycle import (
     DayWriteResult,
@@ -685,10 +686,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     The durable snapshot coordinator (MADR-0032, #417) starts before traffic:
     with ``COACH_SNAPSHOT_BUCKET`` configured and no valid boot state it
     refuses readiness (the entrypoint's ``boot-restore`` is the primary gate;
-    this is the in-process enforcement). On shutdown the coordinator flushes any
-    still-pending write BEFORE the engine is disposed — an idle instance writes
-    nothing, so a deploy-overlap revision can never advance the generation
-    (Cloud Run delivers SIGTERM here; MADR-0032 R3, #449).
+    this is the in-process enforcement). The daily conversation retention
+    task (#548) starts alongside it and sweeps once at startup, then every
+    24 h. On shutdown both tasks are cancelled/stopped BEFORE the engine is
+    disposed — the coordinator flushes any still-pending write (Cloud Run
+    delivers SIGTERM here; MADR-0032 R3, #449).
     """
     settings: Settings = app.state.settings
     app.state.started_at = time.monotonic()
@@ -704,10 +706,18 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         coordinator = SnapshotCoordinator(settings)
         app.state.snapshot_coordinator = coordinator
     await coordinator.start()
+    retention: ConversationRetentionCoordinator | None = getattr(
+        app.state, "retention_coordinator", None
+    )
+    if retention is None:
+        retention = ConversationRetentionCoordinator(settings, snapshot_coordinator=coordinator)
+        app.state.retention_coordinator = retention
+    await retention.start()
     try:
         yield
     finally:
         logger.info("Stopping %s", SERVICE_NAME)
+        await retention.stop()
         await coordinator.stop()
         # Release the persistence engine's connection pool (MADR-008, #166).
         await app.state.db_engine.dispose()

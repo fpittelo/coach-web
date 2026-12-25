@@ -86,7 +86,7 @@ Stored messages and model-generated summaries enter the prompt **only** through 
 ### Retention (C6)
 
 - Raw messages older than **90 days** purged; inactive threads older than **365 days** purged (windows configurable).
-- **Opportunistic only:** purge runs on reset/new-thread and via `maintenance purge-conversations` (reports counts, never content). **No scheduler.**
+- **Triggers:** purge runs on reset/new-thread, via `maintenance purge-conversations` (reports counts, never content), and via an in-app lifespan background task (`maintenance.ConversationRetentionCoordinator`) that sweeps once at startup and then every 24 h — no external scheduler/cron (`#548`).
 - **Purge is live-DB only** (plus optional VACUUM): previously-taken encrypted backups retain the ciphertext of purged/expired content until they age out of backup rotation — recorded, and backup rotation is kept ≤ retention intent (residual R4, MADR-0008 B11 boundary).
 
 ### Failure posture (C7)
@@ -109,7 +109,7 @@ Stored messages and model-generated summaries enter the prompt **only** through 
 | C3 | No transcript/summary content in error bodies, 422 detail or logs (#354/#357 posture); the known journald-leak follow-up lands first (#371) | Failure posture + #371 tracking |
 | C4 | Opaque server-issued `thread_id`; scoping `WHERE thread_id AND athlete_id`; non-owned → 404 fail-closed; archived read-only; server-assigned role | Wire change section |
 | C5 | Memory enters through `assemble_system_prompt`; pinned slot; **block-agnostic re-assert predicate**; regression tests incl. no-memory byte-equivalence | Injection contract — blocking on #350 |
-| C6 | Retention windows; opportunistic purge, no scheduler; purge live-DB only with backup-rotation note; confirm-flag purge; migration 0008 | Retention section |
+| C6 | Retention windows; purge on reset/new-thread, CLI and daily in-app lifespan task (no external scheduler); purge live-DB only with backup-rotation note; confirm-flag purge; migration 0008 | Retention section |
 | C7 | Persistence failure never aborts the SSE stream; degrade stateless with redacted warning; migration fail-closed | Failure posture section |
 
 ## Residual risks accepted (verbatim, from the cyber review)
