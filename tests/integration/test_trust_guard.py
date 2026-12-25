@@ -20,6 +20,7 @@ from unittest.mock import MagicMock
 
 import httpx2
 import pytest
+import truststore
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 REVOKED_FIXTURE = PROJECT_ROOT / "tests" / "fixtures" / "revoked_emsign_g3.pem"
@@ -278,18 +279,21 @@ class TestTrustStoreProbes:
         assert REVOKED_CERT_SHA256 not in fingerprints
 
     def test_verify_httpx2_context_accepts_real_httpx2_context(self) -> None:
-        """httpx2's default trust context is accepted (truststore or system ssl)."""
+        """httpx2's default trust context yields positive system-store evidence."""
         guard = _trust_guard()
         context = httpx2.create_ssl_context(trust_env=False)
         assert isinstance(context, ssl.SSLContext)
         result = guard.verify_httpx2_context(context)
-        assert result is None or result > 0
+        assert isinstance(result, int)
+        assert result > 0
+        assert result == guard.verify_system_trust_store()
 
     def test_verify_httpx2_context_default_uses_httpx2_context(self) -> None:
         """The probe defaults to constructing httpx2's trust context."""
         guard = _trust_guard()
         result = guard.verify_httpx2_context()
-        assert result is None or result > 0
+        assert isinstance(result, int)
+        assert result > 0
 
     @pytest.mark.parametrize("context", [object(), "not-a-context"])
     def test_verify_httpx2_context_rejects_unexpected_objects(self, context: object) -> None:
@@ -306,11 +310,46 @@ class TestTrustStoreProbes:
             guard.verify_httpx2_context(empty_context)
 
     def test_verify_httpx2_context_accepts_plain_system_ssl_context(self) -> None:
-        """A plain ssl.SSLContext with system CAs is enumerated as CA evidence."""
+        """A plain ssl.SSLContext matching the system store yields DER evidence."""
         guard = _trust_guard()
         result = guard.verify_httpx2_context(guard.system_trust_context())
         assert isinstance(result, int)
         assert result > 0
+        assert result == guard.verify_system_trust_store()
+
+    def test_verify_httpx2_context_rejects_wrong_clean_store(self, tmp_path: Path) -> None:
+        """A different clean CA set is rejected by the equivalence check."""
+        guard = _trust_guard()
+        system_certificates = guard.enumerate_der_certificates(
+            guard.system_trust_context(), "system trust store"
+        )
+        assert len(system_certificates) > 1
+        bundle = tmp_path / "single-system-ca.pem"
+        bundle.write_text(ssl.DER_cert_to_PEM_cert(system_certificates[0]), encoding="utf-8")
+        wrong_context = ssl.create_default_context(cafile=str(bundle))
+        with pytest.raises(guard.TrustGuardError):
+            guard.verify_httpx2_context(wrong_context)
+
+    def test_verify_httpx2_context_rejects_enumeration_error(self) -> None:
+        """An ssl.SSLContext whose CA enumeration fails is rejected."""
+        guard = _trust_guard()
+        context = _raising_context(OSError("cannot read CA store"))
+        with pytest.raises(guard.TrustGuardError):
+            guard.verify_httpx2_context(context)
+
+    def test_verify_httpx2_context_rejects_truststore_enumeration_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The truststore branch enumerates the OS store and fails closed on error."""
+        guard = _trust_guard()
+        context = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        monkeypatch.setattr(
+            guard,
+            "system_trust_context",
+            lambda: _raising_context(OSError("cannot read CA store")),
+        )
+        with pytest.raises(guard.TrustGuardError):
+            guard.verify_httpx2_context(context)
 
     def test_probe_cli_reports_clean_trust_stores(self) -> None:
         """The probe CLI prints non-empty counts and absence flags."""
@@ -322,3 +361,4 @@ class TestTrustStoreProbes:
         assert int(fields["system_ca_count"]) > 0
         assert fields["certifi_revoked_sha256_absent"] == "true"
         assert fields["system_revoked_sha256_absent"] == "true"
+        assert int(fields["httpx2_ca_count"]) > 0

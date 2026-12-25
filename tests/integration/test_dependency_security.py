@@ -15,6 +15,7 @@ import tomllib
 from pathlib import Path
 from types import ModuleType
 from typing import Any
+from unittest.mock import MagicMock
 
 import certifi
 import httpx
@@ -151,16 +152,39 @@ class TestCertifiTrustStores:
         guard = _trust_guard()
         context = httpx2.create_ssl_context(trust_env=False)
         assert isinstance(context, ssl.SSLContext)
-        if isinstance(context, truststore.SSLContext):
-            assert guard.verify_httpx2_context(context) is None
-        else:
-            assert guard.verify_httpx2_context(context) is not None
-        system_count = guard.verify_system_trust_store()
-        assert isinstance(system_count, int)
-        assert system_count > 0
         system_certificates = guard.enumerate_der_certificates(
             guard.system_trust_context(), "system trust store"
         )
         system_fingerprints = _fingerprints(system_certificates)
+        assert system_fingerprints
         assert REVOKED_CERT_SHA256 not in system_fingerprints
         assert system_fingerprints != _fingerprints(_certifi_certificates())
+        result = guard.verify_httpx2_context(context)
+        assert isinstance(result, int)
+        assert result == len(system_certificates)
+        if not isinstance(context, truststore.SSLContext):
+            effective_certificates = guard.enumerate_der_certificates(context, "httpx2 trust store")
+            assert _fingerprints(effective_certificates) == system_fingerprints
+
+    def test_httpx2_trust_context_equivalence_rejects_wrong_clean_store(
+        self, tmp_path: Path
+    ) -> None:
+        """A non-empty clean CA set unequal to the system store fails equivalence."""
+        guard = _trust_guard()
+        system_certificates = guard.enumerate_der_certificates(
+            guard.system_trust_context(), "system trust store"
+        )
+        assert len(system_certificates) > 1
+        bundle = tmp_path / "single-system-ca.pem"
+        bundle.write_text(ssl.DER_cert_to_PEM_cert(system_certificates[0]), encoding="utf-8")
+        wrong_context = ssl.create_default_context(cafile=str(bundle))
+        with pytest.raises(guard.TrustGuardError):
+            guard.verify_httpx2_context(wrong_context)
+
+    def test_httpx2_trust_context_enumeration_failure_is_fail_closed(self) -> None:
+        """A context whose enumeration fails raises TrustGuardError."""
+        guard = _trust_guard()
+        context = MagicMock(spec=ssl.SSLContext)
+        context.get_ca_certs.side_effect = OSError("cannot read CA store")
+        with pytest.raises(guard.TrustGuardError):
+            guard.verify_httpx2_context(context)

@@ -211,13 +211,15 @@ def verify_system_trust_store(context: ssl.SSLContext | None = None) -> int:
     return len(certificates)
 
 
-def verify_httpx2_context(context: object | None = None) -> int | None:
-    """Verify the httpx2 trust context and return its CA count when enumerable.
+def verify_httpx2_context(context: object | None = None) -> int:
+    """Verify the effective httpx2 trust store and return its CA count.
 
     Newer httpx2/httpcore2 on Linux returns a plain ssl.SSLContext loaded from
     the system store; older versions return a truststore.SSLContext whose type
-    is not CA-set evidence by itself. Enumerate the system context directly in
-    that case and let the caller separately verify the system trust store.
+    is not CA-set evidence by itself. Enumerate the OS store for the truststore
+    branch, and require a plain context's DER fingerprint set to equal the
+    verified system trust store; empty sets, enumeration errors, and mismatch
+    all fail closed.
     """
     if context is None:
         try:
@@ -233,13 +235,25 @@ def verify_httpx2_context(context: object | None = None) -> int | None:
     except ImportError as exc:
         raise TrustGuardError("truststore is not installed") from exc
     if isinstance(context, truststore.SSLContext):
-        return None
+        store_certificates = enumerate_der_certificates(
+            system_trust_context(), "httpx2 trust store"
+        )
+        assert_revoked_fingerprint_absent(store_certificates, "httpx2 trust store")
+        return len(store_certificates)
     if not isinstance(context, ssl.SSLContext):
         raise TrustGuardError(
             f"httpx2 trust store: unexpected context type {type(context).__name__}"
         )
     certificates = enumerate_der_certificates(context, "httpx2 trust store")
     assert_revoked_fingerprint_absent(certificates, "httpx2 trust store")
+    store_certificates = enumerate_der_certificates(system_trust_context(), "system trust store")
+    assert_revoked_fingerprint_absent(store_certificates, "system trust store")
+    if {fingerprint_der(cert) for cert in certificates} != {
+        fingerprint_der(cert) for cert in store_certificates
+    }:
+        raise TrustGuardError(
+            "httpx2 trust store: effective CA set does not match the system trust store"
+        )
     return len(certificates)
 
 
@@ -248,11 +262,12 @@ def run_probe(site_packages: Path | None = None) -> dict[str, object]:
     version = guard_certifi_version(site_packages)
     certifi_count = verify_certifi_bundle()
     system_count = verify_system_trust_store()
-    verify_httpx2_context()
+    httpx2_count = verify_httpx2_context()
     return {
         "certifi_version": version,
         "certifi_ca_count": certifi_count,
         "system_ca_count": system_count,
+        "httpx2_ca_count": httpx2_count,
         "certifi_revoked_sha256_absent": True,
         "system_revoked_sha256_absent": True,
     }
