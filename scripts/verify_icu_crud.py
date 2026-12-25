@@ -17,12 +17,11 @@ Safety (issue #311 AC2):
 The script holds no secrets: the ``INTERVALS_API_KEY`` lives in the sidecar's
 environment and is never logged or echoed here.
 
-Usage (inside the lane's compose network — the sidecar has no host port):
-
-    docker run --rm --network coach-web-dev_coach-net \
-        -v "$PWD:/workspace:ro" --entrypoint python \
-        ghcr.io/fpittelo/coach-web:dev \
-        /workspace/scripts/verify_icu_crud.py --mcp-url http://coach-mcp:8000/sse
+Usage: see ``docs/qa-standard-podman-runbook.md`` for the approved QA
+invocation. The runner uses the validated QA network and approved immutable
+web image ID, mounts only ``$PWD/scripts:/workspace/scripts:ro``, and receives
+only the named ``COACH_MCP_AUTH_TOKEN`` variable. Never mount the repository
+root, supply an env file/inline secret, or use a mutable image tag.
 """
 
 import argparse
