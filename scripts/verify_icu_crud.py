@@ -28,6 +28,7 @@ Usage (inside the lane's compose network — the sidecar has no host port):
 import argparse
 import asyncio
 import json
+import os
 import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -355,7 +356,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 async def _execute(url: str, plan: GatePlan) -> GateResult:
     """Connect to the sidecar, run the gate, and always disconnect."""
-    sidecar = McpSidecar(MCPClient(url))
+    auth_token = os.environ.get("COACH_MCP_AUTH_TOKEN") or None
+    sidecar = McpSidecar(MCPClient(url, auth_token=auth_token))
     try:
         await sidecar.connect()
     except MCPConnectionError as exc:
