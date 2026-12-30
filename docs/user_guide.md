@@ -93,6 +93,11 @@ The **Chat** view lets you talk to the Coach MCP server through the Coach Web co
 - The app calls the Coach MCP server over the MCP protocol
 - The response is rendered in the chat window
 
+**Data grounding:** the coach verifies your live Intervals.icu data (served by the Intervals.icu
+MCP server) before answering athlete-specific questions, reuses data already fetched in the
+conversation instead of re-fetching it, and tells you plainly when data could not be retrieved
+rather than guessing. General coaching advice is kept separate from your verified data.
+
 ### Direct calendar edits
 
 You can also edit your Intervals.icu calendar in the same conversation — no approval card for
