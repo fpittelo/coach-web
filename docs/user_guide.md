@@ -134,8 +134,10 @@ the UI and always anchors every reply. On top of it, your preferences are yours 
   data do not belong here.
 
 These preferences are stored locally and sent to OpenRouter on every turn (the disclosure in the
-modal states this). Nothing is persisted until you click **Save preferences**. **Reset to Coach
-defaults** resets coaching style and weekly habits; it does not change goals or memory.
+modal states this). Nothing is persisted until you click **Save preferences** in the section you
+edited — both **Coach Style** and **Training Schedule & Habits** save the same full set of
+preferences. **Reset to Coach defaults** resets coaching style and weekly habits; it does not
+change goals or memory.
 
 **Use example schedule** pre-fills a starter template — Monday and Wednesday rest days, a natural
 self-selected cadence (no high-RPM spin drills), and a mix of Zwift sessions (workouts, races,

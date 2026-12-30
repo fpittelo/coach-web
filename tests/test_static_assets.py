@@ -4725,7 +4725,10 @@ class TestAgentSettingsSectionContract:
         assert 'maxlength="1000"' in section
         assert """x-text="agentSettingsForm.standing_preferences.length + ' / 1000'\"""" in section
         assert 'id="agent-standing-counter"' in section
-        assert 'aria-describedby="agent-standing-counter agent-orientation-disclosure"' in section
+        assert (
+            'aria-describedby="agent-standing-counter agent-standing-disclosure '
+            'agent-orientation-disclosure"' in section
+        )
 
     def test_standing_preferences_helper_note_is_non_medical(self) -> None:
         """AC3: the helper explains logistical habits and excludes medical data."""
@@ -4846,8 +4849,9 @@ class TestAgentSettingsSectionContract:
         assert '@submit.prevent="saveObjectives()"' not in section
         buttons = re.findall(r"<button[^>]*>", section)
         submits = [button for button in buttons if 'type="submit"' in button]
-        assert len(submits) == 1
-        assert ":disabled" in submits[0]
+        assert len(submits) == 2  # one Save preferences per agent-settings section
+        for submit in submits:
+            assert ":disabled" in submit
         for button in buttons:
             if button in submits:
                 continue
@@ -5150,11 +5154,13 @@ class TestSettingsUxClarityContract:
         assert "Clear memory" not in goals
 
         assert "Save objectives" not in style
-        assert "Save preferences" not in style
+        assert "Save preferences" in style
+        assert re.search(r'<button[^>]*type="submit"[^>]*>\s*Save preferences', style)
         assert "Reset to Coach defaults" not in style
         assert "Clear memory" not in style
 
         assert "Save preferences" in schedule
+        assert re.search(r'<button[^>]*type="submit"[^>]*>\s*Save preferences', schedule)
         assert "Reset to Coach defaults" in schedule
         assert "Save objectives" not in schedule
         assert "Clear memory" not in schedule
@@ -5175,8 +5181,10 @@ class TestSettingsUxClarityContract:
         assert '@submit.prevent="saveAgentSettings()"' in schedule
         assert '@submit.prevent="saveObjectives()"' not in style
         assert '@submit.prevent="saveObjectives()"' not in schedule
-        # The preferences save button submits its own form, not the goals form.
+        # Each agent-settings section has its own save button in its own form.
+        assert re.search(r'<button[^>]*type="submit"[^>]*>\s*Save preferences', style)
         assert re.search(r'<button[^>]*type="submit"[^>]*>\s*Save preferences', schedule)
+        assert "Save preferences" in style
         assert "Save preferences" in schedule
 
     def test_coaching_approach_and_schedule_habits_are_disambiguated(self) -> None:
@@ -5220,6 +5228,26 @@ class TestSettingsUxClarityContract:
 
         assert (
             "Resets coaching style and weekly habits; does not change goals or memory." in schedule
+        )
+
+    def test_openrouter_disclosure_is_visible_for_both_free_text_fields(self) -> None:
+        """AC5/C4: both free-text fields carry a visible OpenRouter disclosure."""
+        style = self._section("Coach Style")
+        schedule = self._section("Training Schedule &amp; Habits")
+        marker = (
+            "Orientation, environment preference and standing preferences are sent to "
+            "OpenRouter on every turn."
+        )
+
+        assert marker in style
+        assert 'id="agent-orientation-disclosure"' in style
+        assert 'aria-describedby="agent-orientation-counter agent-orientation-disclosure"' in style
+
+        assert marker in schedule
+        assert 'id="agent-standing-disclosure"' in schedule
+        assert (
+            'aria-describedby="agent-standing-counter agent-standing-disclosure '
+            'agent-orientation-disclosure"' in schedule
         )
 
     def test_starter_message_reflects_the_renamed_action(self) -> None:

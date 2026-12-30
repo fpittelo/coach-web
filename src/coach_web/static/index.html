@@ -1232,6 +1232,15 @@
                   </div>
                 </fieldset>
               </div>
+              <div class="settings-actions">
+                <button
+                  class="button"
+                  type="submit"
+                  :disabled="agentSettingsSaving || agentSettingsOrientationOverflow || agentSettingsStandingOverflow"
+                >
+                  Save preferences
+                </button>
+              </div>
             </fieldset>
           </form>
           <!-- Training Schedule & Habits (#419, MADR-0032 C8): the
@@ -1271,11 +1280,14 @@
                   x-model="agentSettingsForm.standing_preferences"
                   rows="3"
                   maxlength="1000"
-                  aria-describedby="agent-standing-counter agent-orientation-disclosure"
+                  aria-describedby="agent-standing-counter agent-standing-disclosure agent-orientation-disclosure"
                 ></textarea>
               </label>
               <p class="settings-note agent-settings-counter" id="agent-standing-counter">
                 <span x-text="agentSettingsForm.standing_preferences.length + ' / 1000'"></span>
+              </p>
+              <p class="settings-note agent-settings-disclosure" id="agent-standing-disclosure">
+                Orientation, environment preference and standing preferences are sent to OpenRouter on every turn.
               </p>
               <p class="settings-note" id="agent-standing-helper">
                 Logistical and session-format habits only: rest days, session format,
