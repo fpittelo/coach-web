@@ -7,6 +7,7 @@ live API call is ever made.
 
 import json
 import logging
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable, MutableMapping, Sequence
 from copy import deepcopy
 from datetime import date
@@ -30,6 +31,7 @@ from coach_web.agent import (
     DEFAULT_SYSTEM_PROMPT,
     ENVIRONMENT_DIRECTIVES,
     ORIENTATION_MAX_CHARS,
+    PROMPT_TOOL_NAMES,
     PROPOSE_PERIODIZATION_TOOL,
     PROPOSE_WEEK_PLAN_TOOL,
     REASSERT_CLAUSE,
@@ -4186,6 +4188,97 @@ class TestDefaultPromptSessionContinuity:
 
         assert "not yet been retrieved in this session" in prompt
         assert "newly synced or recorded data" in prompt
+
+
+class TestIntervalsMcpPromptContract:
+    """DEFAULT_SYSTEM_PROMPT MCP identity, grounding and efficiency contract (#551)."""
+
+    _BACKTICKED_TOOL_LIKE = re.compile(r"`([a-z][a-z0-9]*(?:_[a-z0-9]+)+)`")
+    _NON_TOOL_BACKTICKED = frozenset({"workout_doc"})
+
+    @staticmethod
+    def _allowed_or_synthetic() -> frozenset[str]:
+        return COACH_MCP_ALLOWED_TOOLS | {
+            PROPOSE_WEEK_PLAN_TOOL,
+            PROPOSE_PERIODIZATION_TOOL,
+            REQUEST_RPE_TOOL,
+        }
+
+    def test_ac1_prompt_names_the_intervals_mcp_server_and_namespacing(self) -> None:
+        """AC1: the prompt states the MCP server identity and namespacing rule."""
+        prompt = DEFAULT_SYSTEM_PROMPT
+
+        assert "Intervals.icu MCP server" in prompt
+        assert "namespaced" in prompt
+        assert "allow-listed" in prompt
+        assert "advertised" in prompt
+
+    def test_ac1_every_backticked_tool_identifier_is_allowed_or_synthetic(self) -> None:
+        """AC1: no backticked tool-like identifier escapes the allow-list."""
+        identifiers = set(self._BACKTICKED_TOOL_LIKE.findall(DEFAULT_SYSTEM_PROMPT))
+        tool_identifiers = identifiers - self._NON_TOOL_BACKTICKED
+
+        assert tool_identifiers
+        assert tool_identifiers <= self._allowed_or_synthetic()
+
+    def test_ac1_prompt_tool_name_table_is_centralized_and_valid(self) -> None:
+        """AC6: prompt tool names live in one table and are all callable."""
+        assert PROMPT_TOOL_NAMES
+        assert set(PROMPT_TOOL_NAMES.values()) <= self._allowed_or_synthetic()
+        for name in PROMPT_TOOL_NAMES.values():
+            assert f"`{name}`" in DEFAULT_SYSTEM_PROMPT
+
+    def test_ac2_prompt_teaches_efficient_tool_usage(self) -> None:
+        """AC2: baseline dedup, parallel reads, budgets, stop-when-enough."""
+        prompt = DEFAULT_SYSTEM_PROMPT.lower()
+
+        assert "at most once per session" in prompt
+        assert "without re-fetching" in prompt
+        assert "fresh-data signal" in prompt
+        assert "parallel" in prompt
+        assert "four-get read budget" in prompt
+        assert "20-iteration" in prompt
+        assert "enough data" in prompt
+        assert "pure methodology questions" in prompt
+
+    def test_ac3_prompt_mandates_grounding_before_answering(self) -> None:
+        """AC3: verify athlete data before answering; separate data from advice."""
+        prompt = DEFAULT_SYSTEM_PROMPT.lower()
+
+        assert "grounding-before-answer" in prompt
+        assert "before answering any athlete-specific question" in prompt
+        assert "live tool call" in prompt
+        assert "session metrics block" in prompt
+        assert "from memory or general knowledge" in prompt
+        assert "separate verified data from general advice" in prompt
+
+    def test_ac4_prompt_requires_failure_and_budget_honesty(self) -> None:
+        """AC4: state retrieval failures; never guess or fabricate numbers."""
+        prompt = DEFAULT_SYSTEM_PROMPT.lower()
+
+        assert "could not be retrieved" in prompt
+        assert "never guess" in prompt
+        assert "fabricate" in prompt
+        assert "never invent numbers" in prompt
+        assert "truthfully" in prompt
+        assert "upstream outcome" in prompt
+
+    def test_ac5_prompt_requires_read_before_propose(self) -> None:
+        """AC5: verify current calendar/plan/objectives before proposing changes."""
+        prompt = DEFAULT_SYSTEM_PROMPT.lower()
+
+        assert "read-before-propose" in prompt
+        assert "before proposing any plan or calendar change" in prompt
+        assert "verify the current calendar" in prompt
+        assert "objectives" in prompt
+
+    def test_ac6_prompt_avoids_capabilities_dropped_by_madr_0044(self) -> None:
+        """AC6: no new references to power-model parameters or step-by-step compliance."""
+        prompt = DEFAULT_SYSTEM_PROMPT.lower()
+
+        assert "power model" not in prompt
+        assert "power_model" not in prompt
+        assert "step-by-step" not in prompt
 
 
 class TestCoachAgentSessionMetricsDedup:
