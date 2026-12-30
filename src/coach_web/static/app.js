@@ -1263,7 +1263,7 @@ function coachApp() {
       this.agentSettingsForm.environment_preference = "indoor_first";
       this.agentSettingsForm.standing_preferences = STARTER_STANDING_PREFERENCES;
       this.agentSettingsStarterArmed = false;
-      this.settingsMessage = "Starter habits loaded — review and save.";
+      this.settingsMessage = "Example schedule loaded — review and save.";
     },
 
     cancelStarterHabits() {
