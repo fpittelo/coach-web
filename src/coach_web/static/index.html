@@ -123,7 +123,7 @@
             <button
               class="button button--ghost settings-toggle"
               type="button"
-              aria-label="Open objectives settings"
+              aria-label="Open settings"
               aria-controls="settings-panel"
               :aria-expanded="settingsOpen ? 'true' : 'false'"
               x-ref="settingsToggle"
@@ -1000,14 +1000,18 @@
         <a href="/privacy" target="_blank" rel="noopener noreferrer">Privacy Policy</a>
       </footer>
 
-      <!-- Objectives settings modal (#166, AC1): toggled from the identity
-           bar. Structured Pydantic→HTML only — x-text/x-model bindings, no
-           raw-HTML binding anywhere in the panel (the assistant message
-           body keeps the page's single sanitized renderer). Design tokens
-           throughout, keyboard accessible: Escape closes, focus moves into
-           the dialog on open and returns to the toggle on close. No
+      <!-- Settings modal (#166, AC1; #553 UX clarity): toggled from the
+           identity bar. Structured Pydantic→HTML only — x-text/x-model
+           bindings, no raw-HTML binding anywhere in the panel (the assistant
+           message body keeps the page's single sanitized renderer). Design
+           tokens throughout, keyboard accessible: Escape closes, focus moves
+           into the dialog on open and returns to the toggle on close. No
            animation of its own, so the prefers-reduced-motion contract
-           (#85) is respected trivially. -->
+           (#85) is respected trivially. Four ordered sections (#553 AC2):
+           Training Goals → Coach Style → Training Schedule & Habits → Data &
+           Privacy; each section's controls live inside its own section and
+           the goals/preferences saves use separate forms (Enter never
+           submits the wrong section). -->
       <div
         class="settings-overlay"
         x-show="settingsOpen"
@@ -1025,144 +1029,147 @@
           @keydown.tab="trapSettingsFocus($event)"
         >
           <div class="settings-head">
-            <h2 id="settings-title" class="panel-title">Objectives</h2>
+            <h2 id="settings-title" class="panel-title">Settings</h2>
             <button
               class="button button--ghost settings-close"
               type="button"
-              aria-label="Close objectives settings"
+              aria-label="Close settings"
               @click="closeSettings()"
             >
               Close
             </button>
           </div>
           <p class="settings-lede">
-            Your goals anchor every training recommendation. They are stored
-            locally and injected into the coach's context.
+            Manage your training goals, coach style, training schedule and
+            habits, and data &amp; privacy.
           </p>
+          <p
+            class="settings-note"
+            role="status"
+            aria-live="polite"
+            x-show="settingsMessage"
+            x-text="settingsMessage"
+          ></p>
+          <!-- #181 AC2: the 401 sign-in affordance — a real link next to
+               the "Please sign in." note, gated on the flag so the action
+               never outlives its 401 cause (pairs with #180). -->
+          <a class="signin-link" x-show="settingsSignin" href="/auth/login">Sign in</a>
+          <!-- Training Goals (#166): the Athletic Objective Profile. -->
           <form class="settings-form" @submit.prevent="saveObjectives()">
-            <template x-for="(goal, goalIndex) in objectivesForm.goals" :key="goalIndex">
-              <fieldset class="goal-fieldset">
-                <legend
-                  class="goal-legend"
-                  x-text="goalIndex === 0 ? 'Primary goal' : 'Secondary goal'"
-                ></legend>
-                <div class="field-row">
-                  <label class="field">
-                    <span class="field-label">Type</span>
-                    <select x-model="goal.objective_type">
-                      <option value="outcome">Outcome</option>
-                      <option value="process">Process</option>
-                      <option value="milestone">Milestone</option>
-                    </select>
-                  </label>
-                  <label class="field field--grow">
-                    <span class="field-label">Title</span>
-                    <input
-                      type="text"
-                      x-model="goal.title"
-                      maxlength="200"
-                      required
-                    />
-                  </label>
-                </div>
-                <label class="field">
-                  <span class="field-label">Description</span>
-                  <textarea
-                    x-model="goal.description"
-                    rows="2"
-                    maxlength="2000"
-                  ></textarea>
-                </label>
-                <div class="field-row">
-                  <label class="field field--grow">
-                    <span class="field-label">Target metric</span>
-                    <input
-                      type="text"
-                      x-model="goal.target_metric"
-                      maxlength="100"
-                      placeholder="ftp, 20min_watts, event_time"
-                    />
-                  </label>
-                  <label class="field">
-                    <span class="field-label">Target value</span>
-                    <input
-                      type="number"
-                      x-model="goal.targetValue"
-                      min="0"
-                      step="any"
-                    />
-                  </label>
-                  <label class="field">
-                    <span class="field-label">Target date</span>
-                    <input type="date" x-model="goal.target_date" />
-                  </label>
-                </div>
-                <button
-                  class="button button--ghost goal-remove"
-                  type="button"
-                  x-show="goalIndex > 0"
-                  @click="removeGoal(goalIndex)"
-                >
-                  Remove goal
-                </button>
-              </fieldset>
-            </template>
-            <button class="button button--ghost" type="button" @click="addGoal()">
-              Add secondary goal
-            </button>
-            <div class="field-row">
-              <label class="field">
-                <span class="field-label">Weekly availability (hours)</span>
-                <input
-                  type="number"
-                  x-model="objectivesForm.weeklyAvailabilityHours"
-                  min="0"
-                  max="168"
-                  step="0.5"
-                />
-              </label>
-              <label class="field field--grow">
-                <span class="field-label">Priority disciplines (comma-separated)</span>
-                <input
-                  type="text"
-                  x-model="objectivesForm.priorityDisciplines"
-                  placeholder="road, crit, time trial"
-                />
-              </label>
-            </div>
-            <p
-              class="settings-note"
-              role="status"
-              aria-live="polite"
-              x-show="settingsMessage"
-              x-text="settingsMessage"
-            ></p>
-            <!-- #181 AC2: the 401 sign-in affordance — a real link next to
-                 the "Please sign in." note, gated on the flag so the action
-                 never outlives its 401 cause (pairs with #180). -->
-            <a class="signin-link" x-show="settingsSignin" href="/auth/login">Sign in</a>
-            <div class="settings-actions">
-              <button class="button" type="submit" :disabled="settingsSaving">
-                Save objectives
-              </button>
-            </div>
-            <!-- Orientation & agent preferences (#363, MADR-0026): ONE new
-                 section in the existing modal — free-text orientation
-                 textarea (maxlength 1500 + live counter), two segmented
-                 nullable enum controls with an explicit "default (unset)"
-                 affordance, Save (PUT with the full representation) and a
-                 confirm-gated "Reset to Coach defaults" (DELETE). The C4
-                 disclosure sits adjacent to the textarea so it reads as part
-                 of the input contract. All injected strings bind via x-text
-                 (the orientation is DATA, never markup); native radio groups
-                 with fieldset legends; success/failure rides the shared
-                 settingsMessage note above (role="status" aria-live) — the
-                 section adds no auth surface of its own, inheriting the
-                 modal's 401/sign-in flow unchanged. -->
             <fieldset class="goal-fieldset">
-              <legend class="goal-legend">Orientation &amp; agent preferences</legend>
+              <legend class="goal-legend">Training Goals</legend>
+              <template x-for="(goal, goalIndex) in objectivesForm.goals" :key="goalIndex">
+                <fieldset class="goal-fieldset">
+                  <legend
+                    class="goal-legend"
+                    x-text="goalIndex === 0 ? 'Primary goal' : 'Secondary goal'"
+                  ></legend>
+                  <div class="field-row">
+                    <label class="field">
+                      <span class="field-label">Type</span>
+                      <select x-model="goal.objective_type">
+                        <option value="outcome">Outcome</option>
+                        <option value="process">Process</option>
+                        <option value="milestone">Milestone</option>
+                      </select>
+                    </label>
+                    <label class="field field--grow">
+                      <span class="field-label">Title</span>
+                      <input
+                        type="text"
+                        x-model="goal.title"
+                        maxlength="200"
+                        required
+                      />
+                    </label>
+                  </div>
+                  <label class="field">
+                    <span class="field-label">Description</span>
+                    <textarea
+                      x-model="goal.description"
+                      rows="2"
+                      maxlength="2000"
+                    ></textarea>
+                  </label>
+                  <div class="field-row">
+                    <label class="field field--grow">
+                      <span class="field-label">Target metric</span>
+                      <input
+                        type="text"
+                        x-model="goal.target_metric"
+                        maxlength="100"
+                        placeholder="ftp, 20min_watts, event_time"
+                      />
+                    </label>
+                    <label class="field">
+                      <span class="field-label">Target value</span>
+                      <input
+                        type="number"
+                        x-model="goal.targetValue"
+                        min="0"
+                        step="any"
+                      />
+                    </label>
+                    <label class="field">
+                      <span class="field-label">Target date</span>
+                      <input type="date" x-model="goal.target_date" />
+                    </label>
+                  </div>
+                  <button
+                    class="button button--ghost goal-remove"
+                    type="button"
+                    x-show="goalIndex > 0"
+                    @click="removeGoal(goalIndex)"
+                  >
+                    Remove goal
+                  </button>
+                </fieldset>
+              </template>
+              <button class="button button--ghost" type="button" @click="addGoal()">
+                Add secondary goal
+              </button>
+              <div class="field-row">
+                <label class="field">
+                  <span class="field-label">Weekly availability (hours)</span>
+                  <input
+                    type="number"
+                    x-model="objectivesForm.weeklyAvailabilityHours"
+                    min="0"
+                    max="168"
+                    step="0.5"
+                  />
+                </label>
+                <label class="field field--grow">
+                  <span class="field-label">Priority disciplines (comma-separated)</span>
+                  <input
+                    type="text"
+                    x-model="objectivesForm.priorityDisciplines"
+                    placeholder="road, crit, time trial"
+                  />
+                </label>
+              </div>
+              <div class="settings-actions">
+                <button class="button" type="submit" :disabled="settingsSaving">
+                  Save objectives
+                </button>
+              </div>
+            </fieldset>
+          </form>
+          <!-- Coach Style (#363, MADR-0026): free-text coaching approach
+               (maxlength 1500 + live counter) and two segmented nullable enum
+               controls with an explicit "default (unset)" affordance. The C4
+               disclosure sits adjacent to the textarea so it reads as part of
+               the input contract. All injected strings bind via x-text (the
+               orientation is DATA, never markup); native radio groups with
+               fieldset legends; success/failure rides the shared
+               settingsMessage note above (role="status" aria-live) — the
+               section adds no auth surface of its own, inheriting the modal's
+               401/sign-in flow unchanged. -->
+          <form class="settings-form" @submit.prevent="saveAgentSettings()">
+            <fieldset class="goal-fieldset">
+              <legend class="goal-legend">Coach Style</legend>
               <label class="field">
-                <span class="field-label">Orientation</span>
+                <span class="field-label">Coaching approach</span>
                 <textarea
                   x-model="agentSettingsForm.orientation"
                   rows="4"
@@ -1172,6 +1179,11 @@
               </label>
               <p class="settings-note agent-settings-counter" id="agent-orientation-counter">
                 <span x-text="agentSettingsForm.orientation.length + '/1500'"></span>
+              </p>
+              <p class="settings-note" id="agent-orientation-helper">
+                How the coach should guide you: coaching style and philosophy.
+                Keep schedule and session logistics in Schedule &amp; session
+                habits below.
               </p>
               <p class="settings-note agent-settings-disclosure" id="agent-orientation-disclosure">
                 Orientation, environment preference and standing preferences are sent to OpenRouter on every turn.
@@ -1220,13 +1232,18 @@
                   </div>
                 </fieldset>
               </div>
-              <!-- Standing athlete preferences (#419, MADR-0032 C8): the
-                   session-environment enum (server-owned fixed directive)
-                   plus bounded free text for logistical/session-format
-                   habits only. Health-adjacent intent stays in the enum —
-                   the helper note and the shared C4 disclosure state the
-                   non-medical scope and the OpenRouter transmission. All
-                   bindings are x-text/x-model (structured text only). -->
+            </fieldset>
+          </form>
+          <!-- Training Schedule & Habits (#419, MADR-0032 C8): the
+               session-environment enum (server-owned fixed directive) plus
+               bounded free text for logistical/session-format habits only.
+               Health-adjacent intent stays in the enum — the helper note and
+               the shared C4 disclosure state the non-medical scope and the
+               OpenRouter transmission. All bindings are x-text/x-model
+               (structured text only). -->
+          <form class="settings-form" @submit.prevent="saveAgentSettings()">
+            <fieldset class="goal-fieldset">
+              <legend class="goal-legend">Training Schedule &amp; Habits</legend>
               <fieldset class="agent-settings-segment">
                 <legend class="field-label">Environment preference</legend>
                 <div class="agent-settings-options">
@@ -1249,7 +1266,7 @@
                 </div>
               </fieldset>
               <label class="field">
-                <span class="field-label">Standing preferences</span>
+                <span class="field-label">Schedule &amp; session habits</span>
                 <textarea
                   x-model="agentSettingsForm.standing_preferences"
                   rows="3"
@@ -1261,14 +1278,21 @@
                 <span x-text="agentSettingsForm.standing_preferences.length + ' / 1000'"></span>
               </p>
               <p class="settings-note" id="agent-standing-helper">
-                Logistical and session-format habits only: session format, weekday/weekend
-                scheduling and trainer habits. Do not include medical conditions or health data.
+                Logistical and session-format habits only: rest days, session format,
+                weekday/weekend scheduling and trainer habits. Do not include medical
+                conditions or health data.
               </p>
-              <!-- Starter athlete-habit preset (#439, MADR-0032 C8): one-click
-                   fill of the editable fields. Non-destructive — existing text
-                   arms a confirm step instead of being replaced silently — and
-                   nothing is persisted until the owner clicks Save preferences
-                   (the C4 disclosure above governs the transmission). -->
+              <!-- Starter athlete-habit preset (#439, MADR-0032 C8; #553 AC4):
+                   one-click fill of the editable fields. Non-destructive —
+                   existing text arms a confirm step instead of being replaced
+                   silently — and nothing is persisted until the owner clicks
+                   Save preferences (the C4 disclosure above governs the
+                   transmission). -->
+              <p class="settings-note" id="agent-starter-helper">
+                Fills Environment = Indoor first and the habits text with an
+                example schedule. Nothing is saved until you click Save
+                preferences.
+              </p>
               <div class="settings-actions">
                 <button
                   class="button button--ghost"
@@ -1276,7 +1300,7 @@
                   x-show="!agentSettingsStarterArmed"
                   @click="loadStarterHabits()"
                 >
-                  Load starter habits
+                  Use example schedule
                 </button>
                 <button
                   class="button button--ghost"
@@ -1296,6 +1320,9 @@
                 </button>
               </div>
               <p class="settings-note" x-show="agentSettingsDirty">Unsaved changes.</p>
+              <p class="settings-note" id="agent-reset-scope">
+                Resets coaching style and weekly habits; does not change goals or memory.
+              </p>
               <div class="settings-actions">
                 <button
                   class="button button--ghost"
@@ -1324,39 +1351,38 @@
                 </button>
                 <button
                   class="button"
-                  type="button"
+                  type="submit"
                   :disabled="agentSettingsSaving || agentSettingsOrientationOverflow || agentSettingsStandingOverflow"
-                  @click="saveAgentSettings()"
                 >
                   Save preferences
                 </button>
               </div>
             </fieldset>
-            <!-- Conversation memory (#351, MADR-0025): the athlete can erase
-                 the server-owned transcript. The trigger only opens the
-                 confirm dialog — the destructive POST is gated behind it, the
-                 dialog states the consequence in words, and Cancel owns the
-                 default focus (AC3). -->
-            <fieldset class="goal-fieldset">
-              <legend class="goal-legend">Conversation memory</legend>
-              <p class="settings-note" id="clear-memory-description">
-                The coach keeps your recent conversations so you can continue
-                where you left off. Clearing memory permanently deletes every
-                thread and message.
-              </p>
-              <div class="settings-actions">
-                <button
-                  class="button button--ghost button--danger-ghost"
-                  type="button"
-                  x-ref="clearMemoryTrigger"
-                  aria-describedby="clear-memory-description"
-                  @click="openClearMemory()"
-                >
-                  Clear memory
-                </button>
-              </div>
-            </fieldset>
           </form>
+          <!-- Conversation memory (#351, MADR-0025): the athlete can erase
+               the server-owned transcript. The trigger only opens the
+               confirm dialog — the destructive POST is gated behind it, the
+               dialog states the consequence in words, and Cancel owns the
+               default focus (AC3). -->
+          <fieldset class="goal-fieldset">
+            <legend class="goal-legend">Data &amp; Privacy</legend>
+            <p class="settings-note" id="clear-memory-description">
+              The coach keeps your recent conversations so you can continue
+              where you left off. Clearing memory permanently deletes every
+              thread and message.
+            </p>
+            <div class="settings-actions">
+              <button
+                class="button button--ghost button--danger-ghost"
+                type="button"
+                x-ref="clearMemoryTrigger"
+                aria-describedby="clear-memory-description"
+                @click="openClearMemory()"
+              >
+                Clear memory
+              </button>
+            </div>
+          </fieldset>
         </div>
         <!-- Destructive confirm (#351 AC3): a true alertdialog — named and
              described, Escape dismisses it (stopped before the modal's

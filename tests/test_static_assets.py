@@ -2160,7 +2160,7 @@ class TestCompactStickyHeaderContract:
         assert '<header class="conversation-header"' in html
         assert 'class="identity-bar"' in header
         assert 'aria-label="Coach Web"' in header
-        assert 'aria-label="Open objectives settings"' in header
+        assert 'aria-label="Open settings"' in header
         assert 'aria-label="New chat' in header
 
     # --- AC2: sticky header + viewport-height chat panel -----------------------
@@ -2621,7 +2621,7 @@ class TestObjectivesSettingsContract:
         """The toggle lives in the header identity bar (#80 patterns)."""
         header = _header_block(self._html())
 
-        assert 'aria-label="Open objectives settings"' in header
+        assert 'aria-label="Open settings"' in header
         assert 'aria-controls="settings-panel"' in header
         assert '@click="toggleSettings()"' in header
 
@@ -4649,32 +4649,35 @@ class TestAgentSettingsSectionContract:
     def _css(self) -> str:
         return (STATIC_DIR / "styles.css").read_text(encoding="utf-8").lower()
 
-    def _settings_form(self) -> str:
-        """Return the settings modal <form …>…</form> block."""
+    def _settings_panel(self) -> str:
+        """Return the settings panel block (panel → confirm overlay)."""
         html = self._html()
-        start = html.index('class="settings-form"')
-        return html[start : html.index("</form>", start)]
+        start = html.index('class="settings-panel"')
+        return html[start : html.index('class="confirm-overlay"', start)]
 
     def _section(self) -> str:
-        """Return the agent-settings section block (legend → end of form).
+        """Return the agent-settings sections block (Coach Style → Data).
 
-        The section is the modal form's last element (after the objectives
-        action row — the #181 signin-link contract pins the first
-        ``.settings-actions`` occurrence to the objectives row).
+        The two agent-settings sections (Coach Style + Training Schedule &
+        Habits) share one save/reset contract; the block spans both, from the
+        Coach Style legend to the Data & Privacy legend.
         """
-        html = self._html()
-        start = html.index("Orientation &amp; agent preferences")
-        return html[start : html.index("</form>", start)]
+        panel = self._settings_panel()
+        start = panel.index('<legend class="goal-legend">Coach Style</legend>')
+        return panel[
+            start : panel.index('<legend class="goal-legend">Data &amp; Privacy</legend>', start)
+        ]
 
     # --- section structure (AC1) -------------------------------------------------
 
     def test_section_renders_inside_the_settings_panel(self) -> None:
-        """AC1: the section lives inside the existing settings modal form."""
-        form = self._settings_form()
+        """AC1/AC2: the sections live inside the existing settings modal."""
+        panel = self._settings_panel()
         section = self._section()
 
-        assert "Orientation &amp; agent preferences" in form
-        assert section in form
+        assert "Coach Style" in panel
+        assert "Training Schedule &amp; Habits" in panel
+        assert section in panel
         # One surface, zero new routing: no new dialog/overlay is introduced.
         assert self._html().count('class="settings-overlay"') == 1
         assert self._html().count('role="dialog"') == 1
@@ -4759,7 +4762,7 @@ class TestAgentSettingsSectionContract:
         load = _rule_block(script, "loadStarterHabits()")
         apply_block = _rule_block(script, "applyStarterHabits()")
 
-        assert "Load starter habits" in section
+        assert "Use example schedule" in section
         assert '@click="loadStarterHabits()"' in section
         assert 'this.agentSettingsForm.environment_preference = "indoor_first"' in apply_block
         assert (
@@ -4835,15 +4838,21 @@ class TestAgentSettingsSectionContract:
             "this.agentSettingsStandingOverflow)" in save
         )
 
-    def test_every_section_button_is_a_plain_button(self) -> None:
-        """The section's actions never submit the objectives form."""
+    def test_agent_settings_save_is_scoped_to_its_own_form(self) -> None:
+        """AC2/defect: the preferences save submits its own form, never goals."""
         section = self._section()
 
-        assert '@click="saveAgentSettings()"' in section
+        assert '@submit.prevent="saveAgentSettings()"' in section
+        assert '@submit.prevent="saveObjectives()"' not in section
         buttons = re.findall(r"<button[^>]*>", section)
-        assert len(buttons) >= 4  # Cancel, Reset, Confirm reset, Save
+        submits = [button for button in buttons if 'type="submit"' in button]
+        assert len(submits) == 1
+        assert ":disabled" in submits[0]
         for button in buttons:
+            if button in submits:
+                continue
             assert 'type="button"' in button, button
+        assert "Save preferences" in section
 
     # --- segmented controls (AC1) ------------------------------------------------
 
@@ -5053,6 +5062,171 @@ class TestAgentSettingsSectionContract:
         assert "var(--muted)" in disclosure
         assert counter, "the counter must be styled"
         assert "var(--muted)" in counter
+
+
+class TestSettingsUxClarityContract:
+    """Settings modal clarity redesign (#553, consensus AC1–AC10).
+
+    The modal is renamed to "Settings" and reorganized into four ordered
+    sections — Training Goals, Coach Style, Training Schedule & Habits, Data &
+    Privacy — with each section's save/reset/destructive controls inside its
+    own section. The two free-text fields are disambiguated (Coaching approach
+    vs Schedule & session habits), the starter preset action is renamed to
+    "Use example schedule" with an adjacent helper, and the reset scope is
+    stated in words. All existing contracts (full-representation PUT, C4
+    disclosure, confirm gates, 401 sign-in link, a11y) are preserved.
+    """
+
+    SECTION_ORDER = (
+        "Training Goals",
+        "Coach Style",
+        "Training Schedule &amp; Habits",
+        "Data &amp; Privacy",
+    )
+
+    def _html(self) -> str:
+        return (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+
+    def _script(self) -> str:
+        return (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+
+    def _panel(self) -> str:
+        html = self._html()
+        start = html.index('class="settings-panel"')
+        return html[start : html.index('class="confirm-overlay"', start)]
+
+    def _section(self, name: str) -> str:
+        """Return one section block (its wrapping form → the next section)."""
+        panel = self._panel()
+        starts = []
+        for section_name in self.SECTION_ORDER:
+            marker = f'<legend class="goal-legend">{section_name}</legend>'
+            legend_at = panel.index(marker)
+            form_at = panel.rfind("<form ", 0, legend_at)
+            prev_legend = panel.rfind('<legend class="goal-legend">', 0, legend_at)
+            starts.append(form_at if form_at != -1 and form_at > prev_legend else legend_at)
+        index = self.SECTION_ORDER.index(name)
+        end = starts[index + 1] if index + 1 < len(starts) else len(panel)
+        return panel[starts[index] : end]
+
+    def test_dialog_title_and_aria_labels_are_settings(self) -> None:
+        """AC1: title "Settings", toggle/close aria-labels, four-section lede."""
+        html = self._html()
+        header = _header_block(html)
+        panel = self._panel()
+
+        assert '<h2 id="settings-title" class="panel-title">Settings</h2>' in panel
+        assert 'aria-label="Open settings"' in header
+        assert 'aria-label="Close settings"' in panel
+        assert 'aria-label="Open objectives settings"' not in html
+        assert 'aria-label="Close objectives settings"' not in html
+        lede_at = panel.index('class="settings-lede"')
+        lede = panel[lede_at : panel.index("</p>", lede_at)]
+        for topic in ("goals", "style", "schedule", "data"):
+            assert topic in lede.lower(), topic
+
+    def test_four_sections_render_in_order(self) -> None:
+        """AC2: exact four sections in the consensus order."""
+        panel = self._panel()
+        positions = [
+            panel.index(f'<legend class="goal-legend">{name}</legend>')
+            for name in self.SECTION_ORDER
+        ]
+
+        assert positions == sorted(positions)
+        assert panel.count('<legend class="goal-legend">') == 4
+
+    def test_each_section_owns_its_controls(self) -> None:
+        """AC2: save/reset/destructive controls live inside their own section."""
+        goals = self._section("Training Goals")
+        style = self._section("Coach Style")
+        schedule = self._section("Training Schedule &amp; Habits")
+        data = self._section("Data &amp; Privacy")
+
+        assert "Save objectives" in goals
+        assert '@submit.prevent="saveObjectives()"' in goals
+        assert "Save preferences" not in goals
+        assert "Reset to Coach defaults" not in goals
+        assert "Clear memory" not in goals
+
+        assert "Save objectives" not in style
+        assert "Save preferences" not in style
+        assert "Reset to Coach defaults" not in style
+        assert "Clear memory" not in style
+
+        assert "Save preferences" in schedule
+        assert "Reset to Coach defaults" in schedule
+        assert "Save objectives" not in schedule
+        assert "Clear memory" not in schedule
+
+        assert "Clear memory" in data
+        assert "Save objectives" not in data
+        assert "Save preferences" not in data
+        assert "Reset to Coach defaults" not in data
+
+    def test_goals_and_agent_settings_use_separate_forms(self) -> None:
+        """Defect 2: Enter in a preference field never submits the goals form."""
+        goals = self._section("Training Goals")
+        style = self._section("Coach Style")
+        schedule = self._section("Training Schedule &amp; Habits")
+
+        assert '@submit.prevent="saveObjectives()"' in goals
+        assert '@submit.prevent="saveAgentSettings()"' in style
+        assert '@submit.prevent="saveAgentSettings()"' in schedule
+        assert '@submit.prevent="saveObjectives()"' not in style
+        assert '@submit.prevent="saveObjectives()"' not in schedule
+        # The preferences save button submits its own form, not the goals form.
+        assert re.search(r'<button[^>]*type="submit"[^>]*>\s*Save preferences', schedule)
+        assert "Save preferences" in schedule
+
+    def test_coaching_approach_and_schedule_habits_are_disambiguated(self) -> None:
+        """AC3: labels + helpers distinguish style/philosophy from logistics."""
+        style = self._section("Coach Style")
+        schedule = self._section("Training Schedule &amp; Habits")
+
+        assert "Coaching approach" in style
+        helper_at = style.index('id="agent-orientation-helper"')
+        helper = style[helper_at : style.index("</p>", helper_at)]
+        assert "style" in helper.lower()
+        assert "philosophy" in helper.lower()
+        assert "schedul" in helper.lower()
+        assert "logistic" in helper.lower()
+
+        assert "Schedule &amp; session habits" in schedule
+        assert "Standing preferences" not in schedule
+        note_at = schedule.index('id="agent-standing-helper"')
+        note = schedule[note_at : schedule.index("</p>", note_at)]
+        assert "rest days" in note.lower()
+        assert "session format" in note.lower()
+        assert "trainer habits" in note.lower()
+        assert "medical" in note.lower()
+
+    def test_example_schedule_action_has_adjacent_helper(self) -> None:
+        """AC4: renamed action + helper stating what it fills and no auto-save."""
+        schedule = self._section("Training Schedule &amp; Habits")
+
+        assert "Use example schedule" in schedule
+        assert "Load starter habits" not in schedule
+        assert '@click="loadStarterHabits()"' in schedule
+        helper_at = schedule.index('id="agent-starter-helper"')
+        helper = schedule[helper_at : schedule.index("</p>", helper_at)]
+        assert "Indoor first" in helper
+        assert "habits text" in helper.lower()
+        assert "saved until" in helper.lower()
+
+    def test_reset_scope_label_states_what_resets(self) -> None:
+        """AC9: the reset-scope label names the fields it does not touch."""
+        schedule = self._section("Training Schedule &amp; Habits")
+
+        assert (
+            "Resets coaching style and weekly habits; does not change goals or memory." in schedule
+        )
+
+    def test_starter_message_reflects_the_renamed_action(self) -> None:
+        """AC4: the client confirmation uses the example-schedule wording."""
+        apply_block = _rule_block(self._script(), "applyStarterHabits()")
+
+        assert "Example schedule loaded — review and save." in apply_block
 
 
 # ---------------------------------------------------------------------------
