@@ -1329,9 +1329,10 @@ class TestStreamPhaseContract:
         assert banner_at < composer_at
 
         composer = html[composer_at : html.index("</form>", composer_at)]
-        # Errors never block the composer: the only disable condition is the
-        # in-flight flag (plus the empty-input guard on the button).
-        assert ':disabled="streaming"' in composer
+        # Errors never block the composer: the textarea disable condition is
+        # the in-flight stream flag plus the #563 active-dictation lock (the
+        # error phase itself never gates the composer).
+        assert ":disabled=\"streaming || voiceState !== 'idle'\"" in composer
         assert "phase" not in composer
 
     def test_error_banner_clears_on_the_next_send_and_reset(self) -> None:
@@ -1618,9 +1619,11 @@ class TestComposerErgonomicsContract:
         assert "<textarea" in composer
         assert 'rows="1"' in composer
         assert "<input" not in composer
-        # The x-model / disabled bindings carry over verbatim (#79/#84).
+        # The x-model binding carries over; the disabled binding gains the
+        # #563 dictation lock so programmatic interim rendering cannot clobber
+        # concurrent edits while listening/stopping.
         assert 'x-model="input"' in composer
-        assert ':disabled="streaming"' in composer
+        assert ":disabled=\"streaming || voiceState !== 'idle'\"" in composer
 
     def test_auto_grow_resets_height_before_measuring(self) -> None:
         """AC1: autoGrowTextarea() resets to auto, then sizes to scrollHeight."""
@@ -1840,7 +1843,8 @@ class TestFloatingComposerContract:
     no Node toolchain), same as every stream/composer wiring test above.
     """
 
-    DOCK_ARIA_LABELS = ("Attach file", "Configure tools", "Voice input")
+    PLACEHOLDER_ARIA_LABELS = ("Attach file", "Configure tools")
+    DOCK_ARIA_LABELS = PLACEHOLDER_ARIA_LABELS + ("Voice input",)
     SUBMIT_ARIA_LABEL = "Send message"
     STOP_ARIA_LABEL = "Stop generating"
 
@@ -1939,10 +1943,15 @@ class TestFloatingComposerContract:
             assert ".composer " not in media and ".composer{" not in media
 
     def test_placeholder_buttons_are_disabled_with_coming_soon_tooltips(self) -> None:
-        """AC 1.4: clip/tools/mic are disabled placeholders — no dummy handlers."""
+        """AC 1.4 (#563 rewrite): clip/tools stay disabled placeholders.
+
+        The mic placeholder is rewritten as the real phase-1 voice toggle
+        (#563); its dynamic labels, aria-pressed and click handler are pinned
+        by ``TestBrowserVoiceDictationContract``.
+        """
         composer = self._composer()
 
-        for label in self.DOCK_ARIA_LABELS:
+        for label in self.PLACEHOLDER_ARIA_LABELS:
             button_at = composer.index(f'aria-label="{label}"')
             tag_start = composer.rindex("<button", 0, button_at)
             tag = composer[tag_start : composer.index(">", button_at) + 1]
@@ -1952,12 +1961,26 @@ class TestFloatingComposerContract:
             button = composer[button_at : composer.index("</button>", button_at)]
             assert "@click" not in button, label
 
+        # The mic is no longer a "Coming soon" placeholder: it is the real
+        # voice toggle wired to onVoiceClick().
+        mic_at = composer.index("i-mic")
+        mic_start = composer.rindex("<button", 0, mic_at)
+        mic_button = composer[mic_start : composer.index("</button>", mic_at) + 1]
+        assert 'title="Coming soon"' not in mic_button
+        assert '@click="onVoiceClick()"' in mic_button
+
     def test_icon_buttons_carry_the_aria_labels(self) -> None:
-        """AC 1.6: every icon button is labeled for assistive tech."""
+        """AC 1.6 (#563 rewrite): icon labels are honest and voice-dynamic."""
         composer = self._composer()
 
-        for label in self.DOCK_ARIA_LABELS:
+        for label in self.PLACEHOLDER_ARIA_LABELS:
             assert f'aria-label="{label}"' in composer, label
+        # The mic is a real toggle: Voice input / Stop voice input plus
+        # aria-pressed (AC7 #563).
+        assert (
+            ":aria-label=\"voiceState === 'idle' ? 'Voice input' : 'Stop voice input'\"" in composer
+        )
+        assert ":aria-pressed=\"voiceState !== 'idle' ? 'true' : 'false'\"" in composer
         # The morphing submit control carries both labels as the dynamic
         # binding's branches (one control, two states).
         assert ":aria-label=\"streaming ? 'Stop generating' : 'Send message'\"" in composer
@@ -5331,3 +5354,533 @@ class TestPublicLegalAssetContract:
         assert "var(--accent)" in footer_link
         assert "@font-face" not in css
         assert "url(" not in css
+
+
+# ---------------------------------------------------------------------------
+# Browser voice dictation — phase 1 (#563, MADR-0047)
+# ---------------------------------------------------------------------------
+
+
+class TestBrowserVoiceDictationContract:
+    """Phase-1 browser dictation in the existing composer (#563, MADR-0047).
+
+    Source-level contracts only (ADR-006 §5 — no Node toolchain). The flow is:
+    explicit mic opt-in → inline acknowledged notice → browser
+    SpeechRecognition → reviewable text in the existing Alpine composer →
+    explicit Send/Enter through the existing single form-submit path →
+    POST /api/agent/stream. No backend/audio surface, new dependency, secret,
+    CSP change or HTML dictation path is added.
+    """
+
+    NOTICE_TEXT = (
+        "Optional dictation uses your browser’s speech recognition. Audio may be "
+        "processed on-device or sent to the browser/OS vendor’s recognition service; "
+        "Chrome may use Google. Coach Web receives only dictated text, and nothing is "
+        "sent to Coach until you explicitly select Send or press Enter. Vendor "
+        "retention is governed by the vendor’s terms."
+    )
+    VOICE_METHODS = (
+        "onVoiceClick()",
+        "openVoiceNotice()",
+        "startVoiceFromNotice()",
+        "cancelVoiceNotice()",
+        "focusVoiceMic()",
+        "startVoiceRecognition()",
+        "stopVoiceRecognition()",
+        "cancelVoiceRecognition()",
+        "handleVoiceResult(event, generation)",
+        "handleVoiceError(event, generation)",
+        "handleVoiceEnd(generation)",
+    )
+
+    def _html(self) -> str:
+        return (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+
+    def _script(self) -> str:
+        return (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+
+    def _css(self) -> str:
+        return (STATIC_DIR / "styles.css").read_text(encoding="utf-8").lower()
+
+    def _composer(self) -> str:
+        html = self._html()
+        composer_at = html.index('<form class="composer"')
+        return html[composer_at : html.index("</form>", composer_at)]
+
+    def _voice_methods(self) -> str:
+        script = self._script()
+        return "\n".join(_rule_block(script, signature) for signature in self.VOICE_METHODS)
+
+    def _voice_block(self, marker: str) -> str:
+        html = self._html()
+        at = html.index(marker)
+        start = html.rindex("<", 0, at)
+        return html[start:]
+
+    # --- AC1: notice before capture --------------------------------------------
+
+    def test_privacy_notice_is_inline_with_exact_text_and_actions(self) -> None:
+        """AC1: the inline notice carries the fixed disclosure and Start/Cancel."""
+        html = self._html()
+        composer = self._composer()
+        notice_at = html.index('class="voice-notice"')
+        actions_at = html.index("voice-notice-actions", notice_at)
+        notice = html[notice_at : html.index("</div>", actions_at)]
+
+        assert self.NOTICE_TEXT in notice
+        assert 'role="region"' in notice
+        assert 'aria-label="Voice dictation privacy notice"' in notice
+        assert 'x-show="voiceNoticeOpen"' in notice
+        assert 'x-ref="voiceStart"' in notice
+        assert '@click="startVoiceFromNotice()"' in notice
+        assert "Start dictation" in " ".join(notice.split())
+        assert 'x-ref="voiceCancel"' in notice
+        assert '@click="cancelVoiceNotice()"' in notice
+        assert "Cancel" in notice
+        # The notice sits inside the composer capsule before the textarea.
+        assert '<form class="composer"' in composer
+        assert composer.index('class="voice-notice"') < composer.index("<textarea")
+        # Real buttons inside the form must never submit it.
+        start_at = notice.index('x-ref="voiceStart"')
+        start_tag = notice[notice.rindex("<button", 0, start_at) : notice.index(">", start_at) + 1]
+        assert 'type="button"' in start_tag
+        cancel_at = notice.index('x-ref="voiceCancel"')
+        cancel_tag = notice[
+            notice.rindex("<button", 0, cancel_at) : notice.index(">", cancel_at) + 1
+        ]
+        assert 'type="button"' in cancel_tag
+
+    def test_first_mic_click_shows_notice_without_starting_recognition(self) -> None:
+        """AC1: first click after load opens notice and starts no recognition."""
+        script = self._script()
+        click = _rule_block(script, "onVoiceClick()")
+        open_notice = _rule_block(script, "openVoiceNotice()")
+        start = _rule_block(script, "startVoiceRecognition()")
+
+        assert click, "onVoiceClick() must exist"
+        assert "if (!this.voiceAcknowledged)" in click
+        assert "this.openVoiceNotice();" in click
+        assert click.index("this.openVoiceNotice();") < click.index("this.startVoiceRecognition();")
+        # The not-acknowledged branch returns before any capture start.
+        branch_start = click.index("if (!this.voiceAcknowledged)")
+        branch = click[branch_start : click.index("this.startVoiceRecognition();")]
+        assert "return;" in branch
+        assert "new Recognition" not in click
+        assert "recognition.start" not in click
+        assert "new Recognition" not in open_notice
+        assert "recognition.start" not in open_notice
+        assert "new Recognition" in start
+
+        assert "this.voiceNoticeOpen = true;" in open_notice
+        assert "$nextTick" in open_notice
+        assert "voiceStart" in open_notice
+        assert ".focus()" in open_notice
+
+        # Acknowledgement is volatile state, never a persisted preference.
+        assert "voiceAcknowledged: false" in script
+        for token in ("localStorage", "sessionStorage", "indexedDB", "document.cookie"):
+            assert token not in click, token
+            assert token not in open_notice, token
+            assert token not in start, token
+
+    def test_start_cancel_acknowledge_and_return_focus_to_mic(self) -> None:
+        """AC1: Start acknowledges+starts; Cancel starts nothing; focus returns."""
+        script = self._script()
+        start = _rule_block(script, "startVoiceFromNotice()")
+        cancel = _rule_block(script, "cancelVoiceNotice()")
+        focus_mic = _rule_block(script, "focusVoiceMic()")
+
+        assert "this.voiceAcknowledged = true;" in start
+        assert "this.voiceNoticeOpen = false;" in start
+        assert "this.startVoiceRecognition();" in start
+        assert start.index("this.voiceAcknowledged = true;") < start.index(
+            "this.startVoiceRecognition();"
+        )
+        assert "$nextTick" in start
+        assert "focusVoiceMic" in start
+
+        assert "this.voiceNoticeOpen = false;" in cancel
+        assert "$nextTick" in cancel
+        assert "focusVoiceMic" in cancel
+        assert "startVoiceRecognition" not in cancel
+
+        assert "this.$refs.micButton.focus()" in focus_mic or (
+            "micButton" in focus_mic and ".focus()" in focus_mic
+        )
+        # Later recognition results never steal focus.
+        result = _rule_block(script, "handleVoiceResult(event, generation)")
+        assert ".focus(" not in result
+
+    def test_every_later_session_requires_a_fresh_mic_click(self) -> None:
+        """AC1: no automatic restart; start is only reachable from explicit acts."""
+        script = self._script()
+        end = _rule_block(script, "handleVoiceEnd(generation)")
+        error = _rule_block(script, "handleVoiceError(event, generation)")
+        click = _rule_block(script, "onVoiceClick()")
+        start_notice = _rule_block(script, "startVoiceFromNotice()")
+
+        assert "startRecognition" not in end and "recognition.start" not in end
+        assert "startVoiceRecognition" not in end
+        assert "startVoiceRecognition" not in error
+        assert "startVoiceRecognition();" in click
+        assert 'if (this.voiceState === "idle")' in click
+        assert "stopVoiceRecognition();" in click
+        assert "this.voiceNoticeOpen = false;" in start_notice
+
+    # --- AC2: honest availability fallback -------------------------------------
+
+    def test_feature_detection_requires_secure_context_and_speech_api(self) -> None:
+        """AC2: support = secure context + SpeechRecognition/webkitSpeechRecognition."""
+        script = self._script()
+        init = _rule_block(script, "init()")
+        start = _rule_block(script, "startVoiceRecognition()")
+        composer = self._composer()
+
+        assert "window.isSecureContext" in init
+        assert "window.SpeechRecognition || window.webkitSpeechRecognition" in init
+        assert "this.voiceSupported =" in init
+        assert "!this.voiceSupported" in start
+        assert "getUserMedia" not in script
+        assert "MediaRecorder" not in script
+
+        # Honest static explanation and a disabled mic in unsupported contexts;
+        # no support-matrix/local-processing claim.
+        assert 'class="voice-hint"' in self._html()
+        assert 'x-show="!voiceSupported"' in self._html()
+        assert (
+            "Voice input is unavailable in this browser or context. You can keep typing."
+            in self._html()
+        )
+        assert ':disabled="streaming || !voiceSupported"' in composer
+        assert "local-only" not in self.NOTICE_TEXT.lower()
+        assert "on-device" in self.NOTICE_TEXT
+
+    # --- AC3: explicit toggle and locked-edit lifecycle -------------------------
+
+    def test_recognition_instance_configuration_and_generation_binding(self) -> None:
+        """AC3: one instance per start; continuous/interim/lang from the page."""
+        script = self._script()
+        start = _rule_block(script, "startVoiceRecognition()")
+
+        assert script.count("new Recognition()") == 1
+        assert "this.voiceGeneration += 1;" in start
+        assert start.index("this.voiceGeneration += 1;") < start.index("new Recognition()")
+        assert "recognition.continuous = true;" in start
+        assert "recognition.interimResults = true;" in start
+        assert "recognition.lang = document.documentElement.lang || navigator.language;" in start
+        assert "this.handleVoiceResult(event, generation)" in start
+        assert "this.handleVoiceError(event, generation)" in start
+        assert "this.handleVoiceEnd(generation)" in start
+        assert 'if (!this.voiceSupported || this.streaming || this.voiceState !== "idle")' in start
+        # No language picker.
+        assert "<select" not in self._composer()
+
+    def test_mic_toggle_and_stop_is_idempotent_without_invalidation(self) -> None:
+        """AC3/AC4: listening→Stop once; stopping is idempotent; stop keeps generation."""
+        script = self._script()
+        click = _rule_block(script, "onVoiceClick()")
+        stop = _rule_block(script, "stopVoiceRecognition()")
+
+        assert "this.stopVoiceRecognition();" in click
+        assert 'this.voiceState === "listening"' in click
+        assert 'if (this.voiceState !== "listening")' in stop
+        assert 'this.voiceState = "stopping";' in stop
+        assert stop.index('this.voiceState = "stopping";') < stop.index("recognition.stop()")
+        assert "recognition.abort" not in stop
+        assert "voiceGeneration" not in stop
+        assert "return;" in stop
+
+        composer = self._composer()
+        assert ":aria-pressed=\"voiceState !== 'idle' ? 'true' : 'false'\"" in composer
+        assert (
+            ":aria-label=\"voiceState === 'idle' ? 'Voice input' : 'Stop voice input'\"" in composer
+        )
+        assert ':disabled="streaming || !voiceSupported"' in composer
+        assert 'x-ref="micButton"' in composer
+        # Textarea locked during listening/stopping; re-enabled on error/end.
+        assert ":disabled=\"streaming || voiceState !== 'idle'\"" in composer
+        end = _rule_block(script, "handleVoiceEnd(generation)")
+        error = _rule_block(script, "handleVoiceError(event, generation)")
+        assert 'this.voiceState = "idle";' in end
+        assert 'this.voiceState = "idle";' in error
+
+    # --- AC4: transcript composition -------------------------------------------
+
+    def test_transcript_composition_preserves_base_and_clean_spacing(self) -> None:
+        """AC4: preserve base text, append finals with clean spacing, interim live."""
+        script = self._script()
+        helper = _rule_block(script, "appendDictation(base, addition)")
+        start = _rule_block(script, "startVoiceRecognition()")
+        result = _rule_block(script, "handleVoiceResult(event, generation)")
+        end = _rule_block(script, "handleVoiceEnd(generation)")
+
+        assert helper, "appendDictation(base, addition) helper must exist"
+        assert ".trim()" in helper
+        assert "if (!text)" in helper
+        assert "return base;" in helper
+        assert "return text;" in helper
+        assert "/\\s$/.test(base)" in helper
+
+        assert "this.voiceCommitted = this.input;" in start
+        assert "this.voiceFinalizedCount = 0;" in start
+        assert "if (generation !== this.voiceGeneration)" in result
+        assert "event.results.length === 0" in result
+        assert "result.isFinal" in result
+        assert "appendDictation(this.voiceCommitted, transcript)" in result
+        assert "this.voiceFinalizedCount = i + 1;" in result
+        assert "this.input = appendDictation(this.voiceCommitted, interim);" in result
+        assert "voiceState" not in result, "user Stop must still commit a late final"
+
+        # onend drops only unfinalized interim and restores idle.
+        assert "this.input = this.voiceCommitted;" in end
+        assert 'this.voiceState = "idle";' in end
+        assert "this.send(" not in result and "this.send(" not in end
+        assert "requestSubmit" not in result and "requestSubmit" not in end
+        # No timeout/watchdog fallback state machine in phase 1.
+        voice = self._voice_methods()
+        assert "setTimeout" not in voice
+        assert "setInterval" not in voice
+
+    # --- AC5: abort/invalidate and single dispatch ------------------------------
+
+    def test_cancel_invalidates_and_discards_before_abort(self) -> None:
+        """AC5: generation invalidation and interim discard precede abort()."""
+        script = self._script()
+        cancel = _rule_block(script, "cancelVoiceRecognition()")
+
+        assert cancel, "cancelVoiceRecognition() must exist"
+        assert "this.voiceGeneration += 1;" in cancel
+        assert "recognition.abort()" in cancel
+        assert cancel.index("this.voiceGeneration += 1;") < cancel.index("recognition.abort()")
+        assert "this.input = this.voiceCommitted;" in cancel
+        assert cancel.index("this.input = this.voiceCommitted;") < cancel.index(
+            "recognition.abort()"
+        )
+        assert 'this.voiceError = "";' in cancel
+        assert "voiceErrorMessage" not in cancel
+        assert "this.announce(" not in cancel
+        assert "console." not in cancel
+
+    def test_late_generation_callbacks_are_ignored(self) -> None:
+        """AC5: result/error/end guards reject stale generations first."""
+        script = self._script()
+        for signature, first_mutation in (
+            ("handleVoiceResult(event, generation)", "this.input ="),
+            ("handleVoiceError(event, generation)", "this.voiceError ="),
+            ("handleVoiceEnd(generation)", "this.input ="),
+        ):
+            block = _rule_block(script, signature)
+            guard = "if (generation !== this.voiceGeneration)"
+            assert guard in block, signature
+            assert block.index(guard) < block.index(first_mutation), signature
+            assert "return;" in block[block.index(guard) : block.index(first_mutation)]
+
+    def test_submit_seam_invalidates_then_rechecks_empty_before_single_send(self) -> None:
+        """AC5: interim-only submit discards interim, trims, sends zero POST."""
+        script = self._script()
+        submit = _rule_block(script, "onComposerSubmit()")
+
+        assert "this.cancelVoiceRecognition();" in submit
+        assert 'this.input.trim() === ""' in submit
+        assert "this.send();" in submit
+        cancel_at = submit.index("this.cancelVoiceRecognition();")
+        trim_at = submit.index('this.input.trim() === ""')
+        send_at = submit.index("this.send();")
+        assert cancel_at < trim_at < send_at
+        assert script.count("this.send()") == 1
+
+        # Recognition callbacks never call send()/requestSubmit()/startStream().
+        voice = self._voice_methods()
+        assert "this.send(" not in voice
+        assert "requestSubmit" not in voice
+        assert "startStream" not in voice
+        assert "composerForm" not in voice
+
+    # --- AC6: helper and page lifecycle safety ---------------------------------
+
+    def test_helpers_cancel_before_mutating_input_and_use_next_tick(self) -> None:
+        """AC6: helpers invalidate before changing input; focus/submit next tick."""
+        script = self._script()
+        for signature in (
+            "prefillChip(chip)",
+            "sendSuggestion(suggestion)",
+            "adjustDay(day)",
+            "discussWithCoach()",
+            "send()",
+            "resetChat()",
+        ):
+            block = _rule_block(script, signature)
+            assert block, signature
+            assert "this.cancelVoiceRecognition();" in block, signature
+            assert "this.input =" in block, signature
+            assert block.index("this.cancelVoiceRecognition();") < block.index(
+                "this.input ="
+            ), signature
+
+        for signature, action in (
+            ("prefillChip(chip)", "this.$refs.composer.focus()"),
+            ("sendSuggestion(suggestion)", "this.$refs.composerForm.requestSubmit()"),
+            ("adjustDay(day)", "this.$refs.composer.focus()"),
+            ("discussWithCoach()", "this.$refs.composer.focus()"),
+        ):
+            block = _rule_block(script, signature)
+            assert "$nextTick" in block, signature
+            assert block.index("$nextTick") < block.index(action), signature
+
+    def test_reset_pagehide_and_stream_start_cancel_recognition(self) -> None:
+        """AC6: reset clears voice state; pagehide aborts silently; stream taps cancel."""
+        script = self._script()
+        reset = _rule_block(script, "resetChat()")
+        init = _rule_block(script, "init()")
+        start = _rule_block(script, "startStream(message)")
+
+        assert "this.cancelVoiceRecognition();" in reset
+        assert "this.voiceNoticeOpen = false;" in reset
+        assert 'this.voiceError = "";' in reset
+        assert reset.index("this.cancelVoiceRecognition();") < reset.index("this.input =")
+
+        assert 'window.addEventListener("pagehide"' in init
+        assert "cancelVoiceRecognition()" in init
+
+        assert "this.cancelVoiceRecognition();" in start
+        assert start.index("this.cancelVoiceRecognition();") < start.index(
+            'fetch("/api/agent/stream"'
+        )
+
+    # --- AC7: static errors, accessibility, frozen announce contract -----------
+
+    def test_error_mapping_is_fixed_and_owner_safe(self) -> None:
+        """AC7: fixed mapped strings; raw event.error never enters DOM/logs."""
+        script = self._script()
+        mapping_at = script.index("const VOICE_ERROR_MESSAGES = {")
+        mapping = script[mapping_at : script.index("};", mapping_at)]
+        for code in (
+            "not-allowed",
+            "service-not-allowed",
+            "no-speech",
+            "network",
+            "audio-capture",
+            "language-not-supported",
+        ):
+            assert f'"{code}":' in mapping, code
+        assert "const VOICE_ERROR_GENERIC =" in script
+
+        helper = _rule_block(script, "voiceErrorMessage(code)")
+        assert helper, "voiceErrorMessage(code) helper must exist"
+        assert "Object.prototype.hasOwnProperty.call(VOICE_ERROR_MESSAGES, code)" in helper
+        assert "return VOICE_ERROR_MESSAGES[code];" in helper
+        assert "return VOICE_ERROR_GENERIC;" in helper
+
+        error = _rule_block(script, "handleVoiceError(event, generation)")
+        assert "this.voiceError = voiceErrorMessage(" in error
+        assert "this.voiceError = event.error" not in error
+        assert "this.input = this.voiceCommitted;" in error
+        assert 'this.voiceState = "idle";' in error
+        voice = self._voice_methods()
+        for token in ("console.", "innerHTML", "insertAdjacentHTML", "outerHTML"):
+            assert token not in voice, token
+
+    def test_voice_status_note_is_separate_visible_role_status(self) -> None:
+        """AC7: dedicated visible role=status note; chat announce contract frozen."""
+        html = self._html()
+        script = self._script()
+        status_at = html.index('class="voice-status"')
+        tag_start = html.rindex("<p", 0, status_at)
+        tag_end = html.index(">", tag_start)
+        tag = html[tag_start : tag_end + 1]
+
+        assert 'role="status"' in tag
+        assert 'aria-live="polite"' in tag
+        assert 'x-text="voiceError"' in tag
+        assert 'x-show="voiceError"' in tag
+        assert "visually-hidden" not in tag
+        assert "x-html" not in tag
+        assert 'x-text="liveAnnouncement"' in html
+        assert html.count('x-text="liveAnnouncement"') == 1
+
+        assert script.count("this.announce(") == 2
+        voice = self._voice_methods()
+        assert "this.announce(" not in voice
+        assert "liveAnnouncement" not in voice
+
+    def test_voice_controls_are_keyboard_accessible_and_motion_safe(self) -> None:
+        """AC7: aria-pressed/dynamic labels, focus rings, reduced-motion-safe CSS."""
+        html = self._html()
+        composer = self._composer()
+        css = self._css()
+        notice = html[html.index('class="voice-notice"') : html.index("</form>")]
+
+        assert 'class="button voice-start"' in notice
+        assert 'class="button button--ghost voice-cancel"' in notice
+        assert 'type="button"' in notice
+        assert 'class="icon-button voice-toggle"' in composer
+        assert ":aria-pressed=" in composer
+        assert "voiceState === 'idle' ? 'Voice input' : 'Stop voice input'" in composer
+        assert _rule_block(css, ".button:focus-visible")
+        assert _rule_block(css, ".icon-button:focus-visible")
+
+        for selector in (".voice-notice", ".voice-notice-actions", ".voice-status", ".voice-hint"):
+            rule = _rule_block(css, selector)
+            assert rule, selector
+            assert "animation" not in rule, selector
+            assert "transition" not in rule, selector
+        assert "var(--" in _rule_block(css, ".voice-notice")
+
+    # --- AC8: privacy/regression boundary --------------------------------------
+
+    def test_voice_path_adds_no_network_storage_audio_or_html_surface(self) -> None:
+        """AC8: no fetch, external asset, storage, audio API, x-html, or CSP change."""
+        html = self._html()
+        voice = self._voice_methods()
+        notice_start = html.index('class="voice-notice"')
+        notice = html[notice_start : html.index("voice-notice-actions", notice_start)]
+
+        for token in (
+            "fetch(",
+            "XMLHttpRequest",
+            "localStorage",
+            "sessionStorage",
+            "indexedDB",
+            "document.cookie",
+            "console.",
+            "x-html",
+            "getUserMedia",
+            "MediaRecorder",
+            "AudioContext",
+        ):
+            assert token not in voice, token
+        assert "http://" not in notice and "https://" not in notice
+        assert "<script" not in notice
+        assert "x-html" not in notice
+        assert "x-html" not in self._composer()
+        assert "localStorage" not in self._composer()
+        assert "sessionStorage" not in self._composer()
+
+    # --- AC9: documentation of voice AT posture and manual evidence matrix -----
+
+    def test_accessibility_doc_documents_separate_voice_status_note(self) -> None:
+        """AC7/AC9: docs/accessibility.md records the separate voice status note."""
+        doc = (STATIC_DIR.parents[2] / "docs" / "accessibility.md").read_text(encoding="utf-8")
+
+        assert "Browser voice dictation" in doc
+        assert "voice-status" in doc or 'role="status"' in doc
+        assert "announce()" in doc
+        assert "planned abort" in doc.lower()
+        assert "synthetic" in doc.lower()
+
+    def test_e2e_checklist_contains_the_voice_evidence_matrix(self) -> None:
+        """AC9: docs/e2e-checklist.md carries the required manual evidence matrix."""
+        doc = (STATIC_DIR.parents[2] / "docs" / "e2e-checklist.md").read_text(encoding="utf-8")
+
+        lowered = doc.lower()
+        assert "voice dictation" in lowered
+        for marker in (
+            "vendor routing",
+            "not determined",
+            "missing-onend",
+            "notice",
+            "interim-only",
+            "pagehide",
+            "synthetic",
+        ):
+            assert marker in lowered, marker

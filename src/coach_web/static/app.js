@@ -188,6 +188,24 @@
  * cleared when the next send/stream starts (C-5d) and by resetChat().
  * Pill state is volatile client memory only — never persisted (C-6) —
  * and the styling is classes-only under CSP style-src 'self' (C-7).
+ *
+ * Browser voice dictation phase 1 (#563, MADR-0047): the mic placeholder is
+ * a real explicit toggle. The first click after each page load opens an
+ * inline privacy notice (volatile acknowledgement, never persisted); Start
+ * acknowledges and starts browser SpeechRecognition, Cancel starts nothing.
+ * One recognition instance per generation; continuous/interim results with
+ * the page language compose into the existing x-model textarea (base text
+ * preserved, clean spacing) while the textarea is disabled during
+ * listening/stopping and the mic remains the reachable Stop control. User
+ * Stop calls stop() without invalidating so a late final still commits;
+ * onend drops unfinalized interim. Submit, stream start, reset, pagehide and
+ * every composer-mutating helper invalidate the generation BEFORE abort();
+ * late callbacks are ignored and planned aborts stay silent. The single
+ * onComposerSubmit seam discards interim and re-checks input.trim() so
+ * interim-only dictation sends zero POST; recognition callbacks never send.
+ * Static mapped errors render in a dedicated visible role="status" voice
+ * note — the frozen chat liveAnnouncement/announce() contract is untouched.
+ * No backend/audio surface, dependency, secret, CSP change, or logs.
  */
 
 // 90 s no-event watchdog (AC3, #84): a backstop ABOVE the server's own
@@ -383,6 +401,44 @@ function stripMarkdown(text) {
     .trim();
 }
 
+// Browser voice dictation error vocabulary (#563, MADR-0047): fixed,
+// owner-safe strings keyed by the browser's recognition error code. Raw
+// event.error text, exception detail and dictation content never reach the
+// DOM or console (nLPD/#142 posture unchanged).
+const VOICE_ERROR_MESSAGES = {
+  "not-allowed": "Microphone access was not allowed. You can keep typing.",
+  "service-not-allowed": "Speech recognition is not allowed in this context. You can keep typing.",
+  "no-speech": "No speech was detected. You can keep typing.",
+  "network": "Speech recognition could not reach its service. You can keep typing.",
+  "audio-capture": "No microphone could be captured. You can keep typing.",
+  "language-not-supported": "Your browser language is not supported for dictation. You can keep typing.",
+};
+const VOICE_ERROR_GENERIC = "Voice input failed. You can keep typing.";
+
+function voiceErrorMessage(code) {
+  if (
+    typeof code === "string" &&
+    Object.prototype.hasOwnProperty.call(VOICE_ERROR_MESSAGES, code)
+  ) {
+    return VOICE_ERROR_MESSAGES[code];
+  }
+  return VOICE_ERROR_GENERIC;
+}
+
+// Dictation composition helper (#563 AC4): preserve the text present at
+// dictation start and append committed/interim speech with clean spacing.
+// Empty additions are no-ops returning the base unchanged.
+function appendDictation(base, addition) {
+  const text = typeof addition === "string" ? addition.trim() : "";
+  if (!text) {
+    return base;
+  }
+  if (!base) {
+    return text;
+  }
+  return /\s$/.test(base) ? base + text : base + " " + text;
+}
+
 // Receipt timestamp helper (#279): client-side only (nLPD AC2).
 // stampReceipt records the client clock at push time into the in-memory
 // message; nothing is persisted or transmitted — the transcript stays
@@ -563,6 +619,21 @@ function coachApp() {
     // completed final message — never per token. Static strings or final
     // message content only (nLPD).
     liveAnnouncement: "",
+    // Browser voice dictation phase 1 (#563, MADR-0047): volatile page state
+    // only — the notice acknowledgement is never persisted. voiceState is
+    // idle | listening | stopping; voiceGeneration invalidates every late
+    // recognition callback before abort. voiceCommitted holds the reviewed
+    // text at dictation start plus committed finals; interim text renders in
+    // the disabled textarea and is dropped on onend/error/cancel.
+    voiceSupported: false,
+    voiceNoticeOpen: false,
+    voiceAcknowledged: false,
+    voiceState: "idle",
+    voiceError: "",
+    voiceCommitted: "",
+    voiceFinalizedCount: 0,
+    voiceGeneration: 0,
+    recognition: null,
     // Static endurance starter chips (#86 AC1, PO Q2/Q7): domain-correct
     // client-side strings — no personal data in onboarding (nLPD).
     starterChips: [
@@ -647,6 +718,16 @@ function coachApp() {
       // completed final message is announced by the done handler. Tokens
       // never announce.
       this.$watch("phase", (phase) => this.announcePhase(phase));
+      // Browser voice dictation capability detection (#563 AC2): API presence
+      // plus a secure context only — never proof of on-device processing,
+      // privacy behavior, or a support matrix, and never a permission prompt.
+      this.voiceSupported = Boolean(
+        window.isSecureContext &&
+          (window.SpeechRecognition || window.webkitSpeechRecognition)
+      );
+      // Page lifecycle (#563 AC6): abandoning the page invalidates and aborts
+      // any active recognition silently — no error, no announcement.
+      window.addEventListener("pagehide", () => this.cancelVoiceRecognition());
       // Pending-debrief nudge (#189 AC3, MADR-0010): fetched once at init —
       // the only non-SSE data path (#165). Passive: any failure degrades
       // to no bar, never to an error surface.
@@ -773,6 +854,13 @@ function coachApp() {
         this.stopStreaming();
         return;
       }
+      // Browser voice dictation (#563 AC5): invalidate/abort and discard
+      // unfinalized interim FIRST, then re-check the deliverable input —
+      // interim-only dictation sends nothing and produces zero POST.
+      this.cancelVoiceRecognition();
+      if (this.input.trim() === "") {
+        return;
+      }
       this.send();
     },
 
@@ -885,9 +973,12 @@ function coachApp() {
       // Starter chips (AC2, #86; PO Q8): prefill-and-focus — NEVER
       // auto-send. The composer is filled and focused; sending stays an
       // explicit Enter / Send action. The $watch("input") hook grows the
-      // textarea to fit the prefilled text.
+      // textarea to fit the prefilled text. An active dictation is
+      // invalidated first so old interim/final callbacks cannot overwrite
+      // the prefilled chip (#563 AC6).
+      this.cancelVoiceRecognition();
       this.input = chip;
-      this.$refs.composer.focus();
+      this.$nextTick(() => this.$refs.composer.focus());
     },
 
     sendSuggestion(suggestion) {
@@ -901,9 +992,191 @@ function coachApp() {
       // button AFTER Alpine's reactive DOM write clears its empty-input
       // :disabled binding (a disabled default button blocks requestSubmit).
       // The pills are cleared by startStream() when the submit opens the
-      // new stream (C-5d).
+      // new stream (C-5d). Dictation is invalidated before the input write
+      // (#563 AC6).
+      this.cancelVoiceRecognition();
       this.input = suggestion;
       this.$nextTick(() => this.$refs.composerForm.requestSubmit());
+    },
+
+    // ------------------------------------------------------------------
+    // Browser voice dictation — phase 1 (#563, MADR-0047). Text only in
+    // the existing composer; no raw audio reaches Coach Web, no backend
+    // route, no auto-send/restart, and the frozen chat announce contract
+    // is untouched (the voice note is a separate visible role="status").
+    // ------------------------------------------------------------------
+
+    onVoiceClick() {
+      if (!this.voiceSupported || this.streaming) {
+        return;
+      }
+      if (!this.voiceAcknowledged) {
+        this.openVoiceNotice();
+        return;
+      }
+      if (this.voiceState === "idle") {
+        this.startVoiceRecognition();
+      } else if (this.voiceState === "listening") {
+        this.stopVoiceRecognition();
+      }
+      // voiceState === "stopping": repeated Stop is idempotent (no-op).
+    },
+
+    openVoiceNotice() {
+      this.voiceNoticeOpen = true;
+      this.$nextTick(() => {
+        const start = this.$refs.voiceStart;
+        if (start) {
+          start.focus();
+        }
+      });
+    },
+
+    startVoiceFromNotice() {
+      if (!this.voiceSupported || this.streaming || this.voiceState !== "idle") {
+        return;
+      }
+      this.voiceAcknowledged = true;
+      this.voiceNoticeOpen = false;
+      this.$nextTick(() => this.focusVoiceMic());
+      this.startVoiceRecognition();
+    },
+
+    cancelVoiceNotice() {
+      this.voiceNoticeOpen = false;
+      this.$nextTick(() => this.focusVoiceMic());
+    },
+
+    focusVoiceMic() {
+      const mic = this.$refs.micButton;
+      if (mic) {
+        mic.focus();
+      }
+    },
+
+    startVoiceRecognition() {
+      if (!this.voiceSupported || this.streaming || this.voiceState !== "idle") {
+        return;
+      }
+      const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!Recognition) {
+        return;
+      }
+      this.voiceGeneration += 1;
+      const generation = this.voiceGeneration;
+      this.voiceError = "";
+      this.voiceCommitted = this.input;
+      this.voiceFinalizedCount = 0;
+      this.voiceState = "listening";
+      const recognition = new Recognition();
+      this.recognition = recognition;
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.lang = document.documentElement.lang || navigator.language;
+      recognition.onresult = (event) => this.handleVoiceResult(event, generation);
+      recognition.onerror = (event) => this.handleVoiceError(event, generation);
+      recognition.onend = () => this.handleVoiceEnd(generation);
+      try {
+        recognition.start();
+      } catch {
+        if (generation === this.voiceGeneration) {
+          this.recognition = null;
+          this.voiceState = "idle";
+          this.voiceError = VOICE_ERROR_GENERIC;
+          this.input = this.voiceCommitted;
+        }
+      }
+    },
+
+    stopVoiceRecognition() {
+      if (this.voiceState !== "listening") {
+        return;
+      }
+      this.voiceState = "stopping";
+      const recognition = this.recognition;
+      if (!recognition) {
+        this.voiceState = "idle";
+        return;
+      }
+      try {
+        recognition.stop();
+      } catch {
+        this.recognition = null;
+        this.voiceState = "idle";
+        this.voiceError = VOICE_ERROR_GENERIC;
+        this.input = this.voiceCommitted;
+      }
+    },
+
+    cancelVoiceRecognition() {
+      const active = this.voiceState !== "idle" || this.recognition !== null;
+      // Invalidate BEFORE abort() (#563 AC5): any synchronous or late
+      // result/error/end from the old generation is ignored, including
+      // browser aborted errors and announcements.
+      this.voiceGeneration += 1;
+      const recognition = this.recognition;
+      this.recognition = null;
+      this.voiceState = "idle";
+      this.voiceError = "";
+      this.voiceNoticeOpen = false;
+      if (active) {
+        // Discard unfinalized interim text; keep reviewed/committed text.
+        this.input = this.voiceCommitted;
+      }
+      if (recognition) {
+        try {
+          recognition.abort();
+        } catch {
+          // Planned cancellation: abort failures stay silent (no error/log).
+        }
+      }
+    },
+
+    handleVoiceResult(event, generation) {
+      if (generation !== this.voiceGeneration) {
+        return;
+      }
+      if (!event || !event.results || event.results.length === 0) {
+        return;
+      }
+      let interim = "";
+      for (let i = this.voiceFinalizedCount; i < event.results.length; i += 1) {
+        const result = event.results[i];
+        const transcript =
+          result && result[0] && typeof result[0].transcript === "string"
+            ? result[0].transcript
+            : "";
+        if (result && result.isFinal) {
+          this.voiceCommitted = appendDictation(this.voiceCommitted, transcript);
+          this.voiceFinalizedCount = i + 1;
+        } else {
+          interim = appendDictation(interim, transcript);
+        }
+      }
+      this.input = appendDictation(this.voiceCommitted, interim);
+    },
+
+    handleVoiceError(event, generation) {
+      if (generation !== this.voiceGeneration) {
+        return;
+      }
+      const code = event && typeof event.error === "string" ? event.error : "";
+      if (this.voiceState === "stopping" && code === "aborted") {
+        return;
+      }
+      this.voiceError = voiceErrorMessage(code);
+      this.recognition = null;
+      this.voiceState = "idle";
+      this.input = this.voiceCommitted;
+    },
+
+    handleVoiceEnd(generation) {
+      if (generation !== this.voiceGeneration) {
+        return;
+      }
+      this.recognition = null;
+      this.voiceState = "idle";
+      this.input = this.voiceCommitted;
     },
 
     // ------------------------------------------------------------------
@@ -1344,6 +1617,7 @@ function coachApp() {
     },
 
     send() {
+      this.cancelVoiceRecognition();
       const message = this.input.trim();
       if (!message || this.streaming) {
         return;
@@ -1397,6 +1671,9 @@ function coachApp() {
     },
 
     startStream(message) {
+      // Browser voice dictation (#563 AC6): any stream start invalidates and
+      // aborts recognition before the request is dispatched.
+      this.cancelVoiceRecognition();
       // Stale-event hardening: every SSE handler below captures the epoch at
       // registration and bails unless it is still current. resetChat() aborts
       // the fetch mid-flight, but frames already buffered can still dispatch
@@ -1953,11 +2230,14 @@ function coachApp() {
       // on stream start drops focus to <body>; when the stream ends,
       // keyboard users get the composer back without re-tabbing. Focus
       // is never stolen from a deliberate target (e.g. a plan-card
-      // button tabbed to while streaming).
-      const active = document.activeElement;
-      if ((!active || active === document.body) && this.$refs.composer) {
-        this.$refs.composer.focus();
-      }
+      // button tabbed to while streaming). The $nextTick lets the reactive
+      // disabled binding clear before focusing (#563 AC6).
+      this.$nextTick(() => {
+        const active = document.activeElement;
+        if ((!active || active === document.body) && this.$refs.composer) {
+          this.$refs.composer.focus();
+        }
+      });
     },
 
     async resetChat() {
@@ -1973,6 +2253,11 @@ function coachApp() {
       if (this.resetInFlight) {
         return;
       }
+      // Browser voice dictation (#563 AC6): New chat clears listening/
+      // stopping/error/notice state and invalidates recognition before change.
+      this.cancelVoiceRecognition();
+      this.voiceNoticeOpen = false;
+      this.voiceError = "";
       this.finishStream();
       if (this.conversationRestoreEnabled) {
         this.resetInFlight = true;
@@ -2368,9 +2653,11 @@ function coachApp() {
     adjustDay(day) {
       // Per-day Adjust (PO Q8): prefill-and-focus — NEVER auto-send. The
       // agent's next turn emits a fresh week_plan that replaces the card
-      // (#82 rule), keeping one approval contract.
+      // (#82 rule), keeping one approval contract. Dictation is invalidated
+      // before the input write (#563 AC6).
+      this.cancelVoiceRecognition();
       this.input = "Adjust " + (WEEK_DAY_FULL_NAMES[day.day_of_week] || "that") + "'s session: ";
-      this.$refs.composer.focus();
+      this.$nextTick(() => this.$refs.composer.focus());
     },
 
     rejectWeek() {
@@ -2679,10 +2966,12 @@ function coachApp() {
     discussWithCoach() {
       // Single-click, non-blocking (#478 AC4): prefill-and-focus the
       // composer — NEVER auto-send (the athlete owns the turn). Dismissing
-      // the affordance persists nothing.
+      // the affordance persists nothing. Dictation is invalidated before
+      // the input write (#563 AC6).
       if (!this.quickRateDiscussKey) {
         return;
       }
+      this.cancelVoiceRecognition();
       this.input =
         "Let's talk about " +
         this.quickRateDiscussTitle +
@@ -2692,7 +2981,7 @@ function coachApp() {
       this.quickRateDiscuss = false;
       this.quickRateDiscussKey = "";
       this.quickRateDiscussTitle = "";
-      this.$refs.composer.focus();
+      this.$nextTick(() => this.$refs.composer.focus());
     },
 
     skipQuickRate() {

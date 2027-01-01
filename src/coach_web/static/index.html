@@ -906,28 +906,78 @@
                passive posture (the global error banner stays untouched). -->
           <p class="quick-rate-error" role="status" x-show="quickRateError" x-text="quickRateError"></p>
 
+          <!-- Browser voice dictation phase 1 (#563, MADR-0047): honest
+               static unsupported/insecure explanation (no support-matrix or
+               local-processing claim) and the dedicated visible role="status"
+               voice error note. Planned aborts stay silent; the frozen chat
+               liveAnnouncement region above is untouched. -->
+          <p class="voice-hint" x-show="!voiceSupported" x-cloak>
+            Voice input is unavailable in this browser or context. You can keep typing.
+          </p>
+          <p
+            class="voice-status"
+            role="status"
+            aria-live="polite"
+            x-show="voiceError"
+            x-text="voiceError"
+          ></p>
+
           <!-- Floating composer capsule (#207 AC 1.1/1.3/1.4/1.5): an
                 enclosed rounded card pinned as the panel footer. The dock
                 is a single row INSIDE the capsule (textarea above,
                 utilities below): clip + tools left, mic + submit right;
                 flex-wrap: wrap is the only narrow-viewport degradation —
-                no stacking media query. Clip/tools/mic are disabled
+                no stacking media query. Clip/tools remain disabled
                 placeholders with honest "Coming soon" tooltips — no dummy
-                handlers (Phases 2–4 of epic #206). The submit control
-                morphs into the Stop square while a stream is in flight
-                (AC 1.5) and drives the existing client-side
+                handlers (Phases 2–4 of epic #206); the mic is the real
+                phase-1 browser voice toggle (#563, MADR-0047). The submit
+                control morphs into the Stop square while a stream is in
+                flight (AC 1.5) and drives the existing client-side
                 AbortController — no new server endpoint. The form's
                 submit event is the SINGLE send() dispatch path: the
                 keydown handler routes Enter through requestSubmit() into
                 the same handler, so keydown and implicit submit can never
                 both fire send() (double-send guard, AC 1.3). -->
           <form class="composer" x-ref="composerForm" @submit.prevent="onComposerSubmit()">
+            <!-- Inline privacy notice (#563 AC1): the first mic click after
+                 each page load opens this notice and starts no recognition;
+                 Start dictation acknowledges (volatile page state) and
+                 starts; Cancel starts nothing and returns focus to the mic. -->
+            <div
+              class="voice-notice"
+              role="region"
+              aria-label="Voice dictation privacy notice"
+              x-show="voiceNoticeOpen"
+              x-cloak
+            >
+              <p class="voice-notice-text">Optional dictation uses your browser’s speech recognition. Audio may be processed on-device or sent to the browser/OS vendor’s recognition service; Chrome may use Google. Coach Web receives only dictated text, and nothing is sent to Coach until you explicitly select Send or press Enter. Vendor retention is governed by the vendor’s terms.</p>
+              <div class="voice-notice-actions">
+                <button
+                  class="button voice-start"
+                  type="button"
+                  x-ref="voiceStart"
+                  @click="startVoiceFromNotice()"
+                >
+                  Start dictation
+                </button>
+                <button
+                  class="button button--ghost voice-cancel"
+                  type="button"
+                  x-ref="voiceCancel"
+                  @click="cancelVoiceNotice()"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
             <!-- Auto-growing composer (#83, recapped for #207): rows="1"
                   starts as a single line, autoGrowTextarea() grows it with
                   content up to the ~8-line CSS cap (internal scroll
                   beyond) and the input clear on send/reset shrinks it back
                   via the $watch hook. Enter sends, Shift+Enter newlines,
-                  IME-guarded (AC2). -->
+                  IME-guarded (AC2). The textarea locks while dictation is
+                  listening/stopping (#563 AC3) so programmatic interim
+                  rendering cannot clobber concurrent edits. -->
             <textarea
               rows="1"
               name="message"
@@ -936,7 +986,7 @@
               aria-label="Message for the coach"
               x-model="input"
               x-ref="composer"
-              :disabled="streaming"
+              :disabled="streaming || voiceState !== 'idle'"
               @focus="composerFocused = true"
               @blur="composerFocused = false"
               @keydown="onComposerKeydown($event)"
@@ -966,11 +1016,13 @@
               </div>
               <div class="dock-actions">
                 <button
-                  class="icon-button"
+                  class="icon-button voice-toggle"
                   type="button"
-                  aria-label="Voice input"
-                  title="Coming soon"
-                  disabled
+                  x-ref="micButton"
+                  :aria-label="voiceState === 'idle' ? 'Voice input' : 'Stop voice input'"
+                  :aria-pressed="voiceState !== 'idle' ? 'true' : 'false'"
+                  :disabled="streaming || !voiceSupported"
+                  @click="onVoiceClick()"
                 >
                   <svg class="icon" aria-hidden="true"><use href="#i-mic"></use></svg>
                 </button>

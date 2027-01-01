@@ -87,4 +87,26 @@ by `tests/test_static_assets.py` source assertions.
 
 ---
 
-_Last updated: 2026-10-10 (issue #168 — inline card status notes subsection; live-region posture summary + AT verification procedure, pending execution)._
+## Browser voice dictation status note (issue #563, MADR-0047)
+
+Phase-1 browser dictation adds a **separate visible `role="status"` voice
+note** (`class="voice-status"`, `aria-live="polite"`, bound via `x-text` to
+`voiceError`) beside the composer for static, owner-safe recognition errors.
+It is a DOM status surface, not an `announce()` call site: the frozen chat
+`liveAnnouncement` / `announce()` contract (#149 — exactly two call sites)
+is unchanged. Planned aborts (submit, stream start, reset, pagehide and
+helper-driven cancellation) are silent — no error, no announcement.
+
+The notice's first-click Start/Cancel actions return focus to the mic, the
+mic exposes dynamic Voice input / Stop voice input labels plus
+`aria-pressed`, the textarea is disabled while listening/stopping, and the
+voice controls reuse the existing focus rings and motion-free styling
+(reduced-motion safe). Error codes map to fixed strings — raw
+`event.error` text, exception detail and dictation content are never
+rendered as HTML or logged. Manual browser evidence must use synthetic,
+non-sensitive dictation and is tracked in [e2e-checklist.md](e2e-checklist.md#manual-browser-voice-dictation-evidence-matrix-563-madr-0047);
+vendor routing is recorded as **not determined** where unobservable.
+
+---
+
+_Last updated: 2027-01-01 (issue #563 — browser voice dictation status note subsection; prior: 2026-10-10 issue #168 — inline card status notes subsection; live-region posture summary + AT verification procedure, pending execution)._
