@@ -1098,6 +1098,44 @@ body {
   outline: none; /* the capsule carries the ring (see :focus-within) */
 }
 
+/* Browser voice dictation (#563, MADR-0047): inline privacy notice above
+   the textarea, static unsupported explanation, and the dedicated visible
+   role="status" voice error note. Tokenized, motion-free (reduced-motion
+   safe): no animation or transition is introduced. */
+
+.voice-notice {
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+.voice-notice-text {
+  margin: 0;
+  font-size: 0.85rem;
+  color: var(--ink);
+}
+
+.voice-notice-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.voice-status,
+.voice-hint {
+  margin: 0 0 var(--space-2);
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.voice-status {
+  color: var(--error);
+}
+
 /* Utility dock (AC 1.4, #207): one row inside the capsule — clip + tools
    left, mic + submit right. flex-wrap: wrap is the only narrow-viewport
    degradation (no stacking media query). */
@@ -1117,9 +1155,10 @@ body {
   gap: var(--space-1);
 }
 
-/* Icon buttons (AC 1.4/1.6, #207): square ghost controls for the dock.
-   Clip/tools/mic ship as disabled placeholders with honest "Coming soon"
-   tooltips — no dummy handlers (Phases 2–4 of epic #206). */
+/* Icon buttons (AC 1.4/1.6, #207; #563): square ghost controls for the dock.
+   Clip/tools remain disabled placeholders with honest "Coming soon"
+   tooltips — no dummy handlers (Phases 2–4 of epic #206); the mic is the
+   real phase-1 browser voice toggle (#563, MADR-0047). */
 
 .icon-button {
   border: none;

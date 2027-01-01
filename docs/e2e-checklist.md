@@ -82,6 +82,36 @@ URL only, with synthetic strings only; never run it against prod.
    (`./scripts/lane.sh <lane> down`) and post only the redacted summary
    (journey, position, pass/fail — no page content or personal data).
 
+### Manual browser voice dictation evidence matrix (#563, MADR-0047)
+
+**Release blocker.** Phase-1 browser dictation is not release-ready until
+this matrix is executed with **synthetic, non-sensitive dictation** in every
+browser claimed as supported, redacted evidence is attached to the issue/PR,
+and each row is recorded (never with sensitive audio, personal/health
+dictation, tokens or unredacted snapshots). Feature detection proves API
+presence only — do not infer locality, privacy behavior or a support matrix
+from it, DevTools or CSP. Record **not determined** when vendor audio routing
+or the recognition provider is not observable.
+
+| Evidence area | Required record |
+| :--- | :--- |
+| Environment | Browser/version/OS, secure context, language and relevant settings; exact vendor terms for every browser claimed as supported |
+| Notice and consent | Inline notice visible before first capture after each page load; Start acknowledges and starts; Cancel starts nothing and returns focus to the mic; fresh explicit mic click for every later session; acknowledgement is volatile (not persisted) |
+| Permission | Microphone grant, denial and revocation behavior with static owner-safe messaging |
+| Availability | Unsupported/insecure-context state: disabled mic, static honest explanation, no recognition attempt or permission prompt; typed fallback remains |
+| Transcript behavior | Interim/final composition, preservation of text present at dictation start, clean spacing, empty-result no-op, live interim in disabled textarea, Stop commits a final delivered before onend, Stop/edit/Cancel behavior |
+| Send boundary | No auto-send; recognition callbacks never submit; exactly one existing same-origin `POST /api/agent/stream` after explicit Send and after Enter |
+| Empty submit (interim-only) | Interim-only submit invalidates/aborts and discards interim first, re-checks `input.trim()`, and sends zero POST |
+| Lifecycle invalidation | Submit, stream start, reset/new chat, pagehide and helper cancellation invalidate before `abort()`; late result/error/end callbacks are ignored; planned aborts are silent |
+| Errors and restart | Static mappings for not-allowed, service-not-allowed, no-speech, network, audio-capture, language-not-supported and generic failures; no automatic restart or permission-prompt loop |
+| Stop residual (missing-onend watch) | Watch for a browser that does not fire `onend` after Stop; record any persistent stopping lock as residual evidence and file a follow-up — phase 1 adds no timeout/fallback state machine |
+| Network timing | No Coach Web request during recognition; only the existing same-origin POST after explicit Send/Enter |
+| Vendor routing | Observed browser/OS recognition provider and applicable terms, or **not determined** when unobservable; never inferred from DevTools or CSP |
+
+**Evidence status:** pending manual execution — blocks release until completed
+and attached to #563 (redacted summary only). Every browser claimed as
+supported must carry its own completed row.
+
 ### Safe fault-injection runbook — deterministic New chat handoff (#560)
 
 Fault injection is **browser-boundary only** (Playwright route fulfillment): no
