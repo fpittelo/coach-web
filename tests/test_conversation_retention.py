@@ -26,9 +26,10 @@ import pytest
 from alembic import command
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
+from sqlalchemy import text
 
 from coach_web import maintenance as maintenance_module
-from coach_web.app import create_app
+from coach_web.app import create_app, lifespan
 from coach_web.config import Settings, get_settings
 from coach_web.conversation import PurgeCounts, purge_expired
 from coach_web.maintenance import (
@@ -525,3 +526,52 @@ class TestRetentionLifespanTask:
         assert "RuntimeError" in blob
         assert CONTENT_MARKER not in blob
         assert coordinator.running is False
+
+    async def test_start_awaits_initial_sweep_before_yielding(
+        self, migrated_db: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """#568-A: readiness waits for the initial sweep attempt (controlled ordering).
+
+        Blocks the initial sweep/republish on events and proves the lifespan
+        does not yield before release; after release the first real DB
+        connection/query succeeds. This is a deterministic ordering regression
+        only — not proof of real lock-failure or republish durability.
+        """
+        sweep_started = asyncio.Event()
+        release_sweep = asyncio.Event()
+
+        async def blocked_sweep(*args: object, **kwargs: object) -> PurgeCounts:
+            sweep_started.set()
+            await release_sweep.wait()
+            return PurgeCounts(messages_deleted=0, threads_deleted=0)
+
+        monkeypatch.setattr(maintenance_module, "sweep_expired_conversations", blocked_sweep)
+        settings = Settings(
+            COACH_DB_PATH=str(migrated_db),
+            COACH_SNAPSHOT_BUCKET="",
+            TRUSTED_HOSTS=["testserver"],
+        )
+        app = create_app(settings)
+        lifespan_cm = lifespan(app)
+        startup_task = asyncio.create_task(lifespan_cm.__aenter__())
+        try:
+            await asyncio.wait_for(sweep_started.wait(), timeout=1.0)
+            # Fixed code awaits the initial sweep attempt: startup has not
+            # yielded yet. Unfixed code returns early here and this fails.
+            assert not startup_task.done()
+            release_sweep.set()
+            await asyncio.wait_for(startup_task, timeout=1.0)
+            # First real connection/query after the blocked sweep is released.
+            async with app.state.db_session_factory() as session:
+                result = await session.execute(text("SELECT 1"))
+                assert result.scalar_one() == 1
+        finally:
+            release_sweep.set()
+            if not startup_task.done():
+                startup_task.cancel()
+                try:
+                    await startup_task
+                except asyncio.CancelledError:
+                    pass
+            elif not startup_task.cancelled() and startup_task.exception() is None:
+                await lifespan_cm.__aexit__(None, None, None)
