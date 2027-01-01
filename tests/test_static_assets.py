@@ -1787,7 +1787,7 @@ class TestComposerErgonomicsContract:
         """
         composer = self._composer()
 
-        assert ":disabled=\"!streaming && input.trim() === ''\"" in composer
+        assert ":disabled=\"resetInFlight || (!streaming && input.trim() === '')\"" in composer
 
     def test_send_guard_still_blocks_empty_and_in_flight(self) -> None:
         """AC4: send() keeps its empty-input and streaming guards."""

@@ -44,6 +44,13 @@ def _html() -> str:
     return (STATIC_DIR / "index.html").read_text(encoding="utf-8")
 
 
+def _composer() -> str:
+    """The shipped composer form block."""
+    html = _html()
+    start = html.index('<form class="composer"')
+    return html[start : html.index("</form>", start)]
+
+
 def _script() -> str:
     """The shipped Alpine component."""
     return (STATIC_DIR / "app.js").read_text(encoding="utf-8")
@@ -184,42 +191,130 @@ class TestRehydrateOnLoad:
 
         assert "this.input" not in restore
 
+    def test_restore_adopts_the_server_thread_id_even_when_empty(self) -> None:
+        """AC1: the active thread id is adopted regardless of message count."""
+        restore = _rule_block(_script(), "restoreConversation()")
+        assert restore, "restoreConversation() must exist"
+
+        assignment = 'this.threadId = typeof body.thread_id === "number" ? body.thread_id : null;'
+        assert assignment in restore
+        await_at = restore.index("await response.json()")
+        guard_at = restore.index("if (this.streaming || this.messages.length > 0)", await_at)
+        adopt_at = restore.index(assignment)
+        messages_at = restore.index("this.messages = restoredMessages(body.messages)")
+        assert await_at < guard_at < adopt_at < messages_at
+        # Adoption is unconditional for an empty transcript: no message-count
+        # gate stands between the guard and the thread_id assignment.
+        assert "body.messages" not in restore[guard_at:adopt_at]
+
 
 class TestNewChatArchives:
-    """AC2: "New chat" archives the active thread and starts fresh."""
+    """AC2/AC3/AC4/AC5 (#351, #560): "New chat" awaits reset and starts fresh."""
 
-    def test_new_chat_archives_through_the_reset_endpoint(self) -> None:
-        """The header action posts the archive when there is something to save."""
+    def test_new_chat_awaits_the_reset_endpoint(self) -> None:
+        """The header action awaits the archive before touching the view."""
         script = _script()
         reset = _rule_block(script, "resetChat()")
         archive = _rule_block(script, "archiveConversation()")
         assert reset, "resetChat() must exist"
         assert archive, "archiveConversation() must exist"
 
-        assert "const hadConversation = this.messages.length > 0;" in reset
-        assert "if (hadConversation && this.conversationRestoreEnabled)" in reset
-        assert "this.archiveConversation();" in reset
+        assert "async resetChat()" in script
+        assert "if (this.resetInFlight)" in reset
+        assert "this.resetInFlight = true" in reset
+        assert "await this.archiveConversation()" in reset
+        assert "this.resetInFlight = false" in reset
+        # AC5: reset is called whenever restore is enabled — even when the
+        # local transcript is empty (no hadConversation short-circuit).
+        assert "if (this.conversationRestoreEnabled)" in reset
+        assert "hadConversation" not in reset
+        assert "this.messages.length" not in reset
         assert 'fetch("/api/conversation/reset"' in archive
         assert 'method: "POST"' in archive
 
-    def test_new_chat_clears_the_view_and_composer(self) -> None:
-        """The view clears locally; the archive never blocks the reset."""
+    def test_new_chat_clears_only_after_a_successful_reset(self) -> None:
+        """No transcript clear before the fresh thread id arrives; then clear."""
         reset = _rule_block(_script(), "resetChat()")
         assert reset, "resetChat() must exist"
 
-        assert "this.finishStream();" in reset
-        assert "this.messages = [];" in reset
-        assert 'this.input = "";' in reset
-        assert reset.index("this.messages = [];") < reset.index("this.archiveConversation();")
+        await_at = reset.index("await this.archiveConversation()")
+        adopt_at = reset.index("this.threadId = body.thread_id")
+        clear_at = reset.index("this.messages = [];")
+        input_at = reset.index('this.input = "";')
+        assert await_at < adopt_at < clear_at < input_at
 
-    def test_archive_failure_stays_visible_and_never_claims_success(self) -> None:
-        """A failed archive surfaces the non-blocking banner (no false calm)."""
-        archive = _rule_block(_script(), "archiveConversation()")
-        assert archive, "archiveConversation() must exist"
+    def test_new_chat_and_send_are_disabled_while_reset_is_in_flight(self) -> None:
+        """AC3: New chat and send are disabled/guarded during the awaited reset."""
+        html = _html()
+        script = _script()
+        match = re.search(r"<button\b[^>]*new-chat[^>]*>.*?</button>", html, re.DOTALL)
+        assert match is not None, "New chat button not found"
+        assert ':disabled="resetInFlight"' in match.group(0)
 
+        composer = _composer()
+        assert ":disabled=\"resetInFlight || (!streaming && input.trim() === '')\"" in composer
+        send = _rule_block(script, "send()")
+        assert send, "send() must exist"
+        assert "if (this.resetInFlight)" in send
+
+    def test_reset_failure_preserves_state_behind_a_static_banner(self) -> None:
+        """AC4: failure returns before clearing; banner is static and value-free."""
+        script = _script()
+        reset = _rule_block(script, "resetChat()")
+        archive = _rule_block(script, "archiveConversation()")
+        assert reset and archive
+
+        adopt_at = reset.index("this.threadId = body.thread_id")
+        clear_at = reset.index("this.messages = [];")
+        missing_at = reset.index("if (!body)")
+        invalid_at = reset.index('if (typeof body.thread_id !== "number")')
+        assert missing_at < invalid_at < adopt_at < clear_at
+        assert "return;" in reset[missing_at:invalid_at]
+        assert "return;" in reset[invalid_at:adopt_at]
         assert "this.errorBanner = ARCHIVE_FAILED_BANNER" in archive
         assert "response.status === 401" in archive
         assert ".catch(" in archive
+        banner_line = next(
+            line for line in script.splitlines() if "const ARCHIVE_FAILED_BANNER" in line
+        )
+        assert "${" not in banner_line
+        assert "console." not in script
+
+
+class TestThreadIdHandoff:
+    """AC1/AC2 (#560): server-issued thread_id rides every known stream call."""
+
+    def test_state_declares_thread_id_and_reset_guard(self) -> None:
+        """The component tracks the server-issued id and the awaited-reset guard."""
+        script = _script()
+
+        assert "threadId: null" in script
+        assert "resetInFlight: false" in script
+
+    def test_stream_sends_thread_id_only_when_known(self) -> None:
+        """Known id rides the body; the initial null omits the field."""
+        start = _rule_block(_script(), "startStream(message)")
+        assert start, "startStream(message) must exist"
+
+        assert "if (this.threadId !== null)" in start
+        assert "payload.thread_id = this.threadId;" in start
+        assert "body: JSON.stringify(payload)" in start
+        conditional_at = start.index("if (this.threadId !== null)")
+        assign_at = start.index("payload.thread_id = this.threadId;")
+        fetch_at = start.index('fetch("/api/agent/stream"')
+        assert conditional_at < assign_at < fetch_at
+
+    def test_stream_failure_stays_fail_closed_without_thread_fallback(self) -> None:
+        """404/409 stays fail-closed: static error, no silent fallback id."""
+        start = _rule_block(_script(), "startStream(message)")
+        assert start, "startStream(message) must exist"
+
+        assert "failure.status = response.status" in start
+        assert "this.errorBannerSignin = error.status === 401" in start
+        # No silent fallback: the client never clears or replaces the
+        # server-issued thread id after a stream failure.
+        assert "this.threadId =" not in start
+        assert "thread_id: this.threadId" not in start
 
 
 class TestClearMemory:
