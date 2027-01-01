@@ -586,6 +586,32 @@ class TestPublicLegalPages:
         ):
             assert phrase in lowered, phrase
 
+    def test_privacy_policy_covers_optional_browser_voice_dictation(self) -> None:
+        """#562 AC5: optional browser dictation, vendor audio and opt-in limits."""
+        lowered = (STATIC_DIR / "privacy.html").read_text(encoding="utf-8").lower()
+
+        for phrase in (
+            "speechrecognition",
+            "on-device",
+            "speech-recognition service",
+            "chrome may send audio to google",
+            "non-exhaustive",
+            "processor or sub-processor",
+            "does not receive, upload, store or log raw audio",
+            "only the recognized text in the composer",
+            "select send or press enter",
+            "explicit opt-in",
+            "first capture after each page load requires an",
+            "acknowledged inline notice",
+            "no background listening or auto-send",
+            "openrouter",
+            "encrypted chat-retention policy",
+            "clear memory",
+            "does not delete",
+            "vendor-side copies",
+        ):
+            assert phrase in lowered, phrase
+
 
 class TestProfileAvatarContract:
     """Google profile avatar in the identity bar (#319).

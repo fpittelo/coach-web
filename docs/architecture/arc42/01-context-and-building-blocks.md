@@ -64,10 +64,12 @@ C4Context
     System_Boundary(cw_boundary, "Coach Web Ecosystem") {
         System(landing, "Coach Web Public Landing", "Secret-free distroless static surface serving landing page and canonical sign-in CTA (MADR-0031)")
         System(console, "Coach Web Console Pod", "FastAPI coaching cockpit + MCP sidecar behind IAP and Google OIDC (MADR-0027)")
+        System(browser_composer, "Coach Web Browser Composer", "Accepted decision (MADR-0047); reviewable dictation surface not implemented until #563 ships")
     }
 
     System_Ext(google_iap, "Google IAP & OIDC", "Zero-trust edge gate and identity provider enforcing owner email allowlist")
     System_Ext(openrouter, "OpenRouter API", "LLM inference gateway executing tool-assisted coaching turns over HTTPS")
+    System_Ext(speech_vendor, "Browser/OS Speech Recognition", "Accepted decision: on-device or vendor-hosted recognizer; locality, retention and region not determined (MADR-0047)")
     System_Ext(intervals, "Intervals.icu API", "Authoritative endurance telemetry, wellness, and workout calendar platform")
     System_Ext(ghcr, "GHCR Container Registry", "OCI image registry for coach-web / coach-mcp / landing artifacts")
     SystemDb_Ext(gcs_snap, "GCS Snapshot Bucket (EUROPE-WEST6)", "Dedicated regional bucket storing whole-file Fernet-encrypted SQLite snapshots (MADR-0032)")
@@ -75,6 +77,10 @@ C4Context
     Rel(visitor, landing, "Views public overview", "HTTPS GET /")
     Rel(landing, google_iap, "Hands off sign-in CTA to canonical console URL", "HTTPS link")
     Rel(athlete, google_iap, "Authenticates & streams coaching turns", "HTTPS / SSE")
+    Rel(athlete, browser_composer, "Optional opt-in dictation & text review (accepted decision, implementation pending)", "Browser UI")
+    Rel(browser_composer, speech_vendor, "Microphone audio; on-device or vendor remote (not determined)", "Web Speech API")
+    Rel(speech_vendor, browser_composer, "Recognition text only", "Web Speech API")
+    Rel(browser_composer, google_iap, "Reviewed text only after explicit Send/Enter (implementation pending)", "HTTPS POST /api/agent/stream")
     Rel(google_iap, console, "Forwards verified requests", "HTTPS + IAP JWT")
     Rel(console, openrouter, "Streams sanitized prompt & tool schemas", "HTTPS REST/SSE")
     Rel(console, intervals, "Reads telemetry & directly edits single calendar events via coach-mcp", "HTTPS REST")
@@ -88,14 +94,15 @@ C4Context
 | **Visitor → `coach-web-landing`** | HTTPS (`GET` / `HEAD` on `/` and `/static/landing.css`) | Cloud Run `roles/run.invoker = allUsers`, `iap-enabled` absent, zero cookies, zero env vars, constant CTA to canonical console URL ([MADR-0031](../../adr/0031-public-landing-surface-with-iap-unchanged.md)). |
 | **Athlete → `coach-web` (Cloud Run)** | HTTPS + SSE via Google Front End + IAP | Direct-on-service IAP (`roles/run.invoker` held exclusively by IAP service agent) + in-app Google OIDC session cookie (`cw_session`, `HttpOnly`, `Secure`, `SameSite=Lax`, host-only) restricted to `AUTH_WHITELIST_EMAILS` ([MADR-0027](../../adr/0027-cloud-run-production-operating-model.md)). |
 | **Athlete → `coach-web` (Local Lanes)** | HTTP on `127.0.0.1:{8100,8200,8000}` | Host loopback binding is the primary boundary; local `prod` enables Google OIDC as defense-in-depth (pre-MADR ADR-007, [MADR-0024](../../adr/0024-always-on-prod-lane-release-verified-auto-update.md)). |
+| **Browser composer ↔ browser/OS recognition (accepted [MADR-0047](../../adr/0047-browser-voice-dictation.md); implementation pending #563)** | Web Speech API; explicit opt-in and acknowledged notice before first capture after each page load | Microphone audio may be processed on-device or sent to a browser/OS vendor; locality, retention, logging, subprocessors and region are **not determined**. Only recognition text enters the composer. Coach Web adds no raw-audio receipt/upload/storage or dictation-specific audio/transcript logging. No text reaches `POST /api/agent/stream` until explicit Send/Enter through the existing single dispatch; recognition callbacks never send. |
 | **`coach-web` → `coach-mcp` Sidecar** | MCP over HTTP SSE (`:8000/sse`, pod-local / Compose internal network) | `coach-web` never holds `INTERVALS_API_KEY`; the agent loop enforces `COACH_MCP_ALLOWED_TOOLS` (19 reads + exactly 3 single-event writes, [MADR-0034](../../adr/0034-direct-conversational-calendar-writes.md)). The 3 direct writes are bounded pre-hub by the C1 mutation budget, C2 verified-event gate, C3 self `athlete_id` pin and C4 preservation guard; all other write tools execute only on explicit `POST /api/week/approve` (weekly batch upsert). The former `github-mcp` HTTP sidecar channel is retired (MADR-0033/#443). |
 | **`coach-web` → OpenRouter** | HTTPS (`https://openrouter.ai/api/v1`) + `OPENROUTER_API_KEY` | Transmits the sanitized coaching prompt, server-owned thread window, and MCP tool outputs (reads plus the scoped single-event write results); explicit owner UI disclosure governed by [MADR-0026](../../adr/0026-admin-orientation-and-agent-settings-prompt-precedence-and-sanitizer-contract.md) C4. |
 | **`coach-web` → GCS Snapshot Store** | HTTPS (`https://storage.googleapis.com`, JSON API v1) + metadata OAuth token | Dedicated `coach-web-509209-snapshots` bucket (`EUROPE-WEST6`, UBLA, PAP `enforced`), bucket-scoped `coachWebSnapshotObjectActor` custom role, `ifGenerationMatch` preconditions, whole-file `Fernet` ciphertext ([MADR-0032](../../adr/0032-durable-longitudinal-memory-snapshot-store.md)). |
 
 ### 3.3 Scope Decisions
 
-- **In scope:** interactive readiness & training chat, structured workout proposal cards with explicit human approval, direct conversational create/update/delete of single Intervals.icu calendar events with explicit-Watt ERG `workout_doc` (MADR-0034), encrypted debriefs/threads/summaries, macro-objectives/periodization/microcycle drafts, owner orientation & standing preferences, Cloud Run scale-to-zero durability, and public static entry page.
-- **Out of scope:** unapproved Intervals.icu writes beyond the three scoped single-event tools (batch/activity/wellness family), multi-user/multi-tenant accounts, vector databases or embedding RAG pipelines, client-side API keys, and third-party analytics/trackers.
+- **In scope:** interactive readiness & training chat, structured workout proposal cards with explicit human approval, direct conversational create/update/delete of single Intervals.icu calendar events with explicit-Watt ERG `workout_doc` (MADR-0034), encrypted debriefs/threads/summaries, macro-objectives/periodization/microcycle drafts, owner orientation & standing preferences, Cloud Run scale-to-zero durability, and public static entry page. **Accepted decision, not implemented:** phase-1 browser dictation into the reviewable composer under [MADR-0047](../../adr/0047-browser-voice-dictation.md); #563 remains blocked until #562 is merged and closed.
+- **Out of scope:** unapproved Intervals.icu writes beyond the three scoped single-event tools (batch/activity/wellness family), multi-user/multi-tenant accounts, vector databases or embedding RAG pipelines, client-side API keys, and third-party analytics/trackers. For the accepted dictation decision: backend audio upload/STT, raw-audio persistence, spoken Coach replies/TTS, auto-send, background listening, and automatic recognition restart.
 
 ---
 
