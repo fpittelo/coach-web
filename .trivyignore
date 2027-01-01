@@ -94,6 +94,30 @@ CVE-2026-119586
 CVE-2026-154739
 # exp: 2027-01-03
 CVE-2026-154740
+# libsqlite3-0 (3.46.1-7+deb13u2, debian 13.8 trixie): CVE-2026-159452 heap
+# buffer overflow (CWE-787) in fts5PoslistFilterCallback() via FTS5 position
+# lists with incomplete varints (#566). Upstream fixed in SQLite 3.55.0
+# (released 2026-12-07; commit fce5d438, 2026-12-04); Debian trixie and
+# trixie-security ship 3.46.1-7+deb13u2 as vulnerable, tagged <no-dsa> (minor)
+# — the fix exists only in forky/sid 3.55.0-1, so no python:3.12-slim digest
+# is CVE-clean and no supported upgrade path exists (in-image apt-cache
+# policy: installed == candidate 3.46.1-7+deb13u2, measured 2027-01-01;
+# sid/forky is out of bounds).
+# Trigger: an FTS5 virtual table (malformed index or a shadow-table write)
+# plus a column-filtered MATCH query. Unreachable: the migrated schema has no
+# FTS5/virtual/shadow table (pinned against an explicit table allowlist by
+# tests/test_sqlite_schema_allowlist.py), the app exposes no arbitrary-SQL
+# interface, no column-filtered MATCH and no database import/restore endpoint
+# (restore is the owner-run coach_web.maintenance CLI + boot-restore), and the
+# SQLite file is owner-local (single-user, Fernet-encrypted snapshots).
+# INVALIDATION: remove this entry immediately if a fix becomes reachable or if
+# any FTS5 table, shadow-table write, column-filtered MATCH, attacker-controlled
+# SQL, or arbitrary DB import/restore path is introduced — that needs fresh
+# security review and cannot inherit this acceptance. No automatic renewal:
+# re-triage AC1-AC2 at expiry and renew only with fresh evidence and
+# @cyber-security sign-off, otherwise remove the entry and restore the red gate.
+# exp: 2027-01-03
+CVE-2026-159452
 # pcre2 (CVE-2026-103111) acceptance REMOVED at its 2026-11-03 expiry: the
 # re-triage verified the fix is now in the mutable python:3.12-slim tag the
 # Dockerfile builds from (libpcre2-8-0 10.46-1~deb13u3, measured 2026-11-14),
