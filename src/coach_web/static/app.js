@@ -14,13 +14,21 @@
  * data-conversation-restore="true", so auth-disabled lanes and the public
  * landing page issue no restore call at all (AC4).
  *
- * Reset & clear-memory UX (#351): "New chat" (resetChat) archives the active
- * thread through POST /api/conversation/reset when there is something to
- * archive, then clears every client state slice — no thread browser, the
- * archived thread simply leaves the active view. "Clear memory" (settings
- * modal) is an explicit, confirm-gated destructive action: the dialog states
- * the consequence, Cancel owns the default focus, and only its confirm button
- * POSTs /api/conversation/purge with the explicit {confirm: true} flag.
+ * Reset & clear-memory UX (#351, #560): "New chat" (resetChat) AWAITS the
+ * server-owned reset through POST /api/conversation/reset whenever restore
+ * is enabled (even with an empty local transcript), adopts the fresh
+ * server-issued thread_id, and ONLY THEN clears every client state slice —
+ * no thread browser, the archived thread simply leaves the active view.
+ * While the reset is in flight, New chat and send stay disabled/guarded;
+ * a failure preserves the transcript, thread id and composer behind a
+ * static value-free banner (no console output, no fallback thread). The
+ * client mirrors the active thread_id from GET /api/conversation and
+ * POST /api/conversation/reset and sends it on POST /api/agent/stream
+ * once known (omitted only before the first id exists). "Clear memory"
+ * (settings modal) is an explicit, confirm-gated destructive action: the
+ * dialog states the consequence, Cancel owns the default focus, and only
+ * its confirm button POSTs /api/conversation/purge with the explicit
+ * {confirm: true} flag.
  *
  * Rendering posture (ADR-006 §9, gated by STRIDE #87): user data is only
  * ever bound with x-text. Assistant messages are the sole HTML-rendered
@@ -616,6 +624,12 @@ function coachApp() {
     // /api/conversation (AC4). clearMemory* drive the destructive confirm
     // dialog (message + busy flag are dialog-local state).
     conversationRestoreEnabled: false,
+    // Deterministic New chat handoff (#560): threadId mirrors the
+    // server-issued active thread id from GET /api/conversation and
+    // POST /api/conversation/reset (null only before the first id is known);
+    // resetInFlight gates New chat and send during the awaited reset.
+    threadId: null,
+    resetInFlight: false,
     clearMemoryOpen: false,
     clearMemoryBusy: false,
     clearMemoryMessage: "",
@@ -1334,6 +1348,11 @@ function coachApp() {
       if (!message || this.streaming) {
         return;
       }
+      // Awaited reset guard (#560 AC3): while New chat is awaiting its
+      // reset response, a send can never race the thread handoff.
+      if (this.resetInFlight) {
+        return;
+      }
       // Quick-rate bar (#478 AC5): a sent message steps the bar out of the
       // way for the rest of the conversation — the coach owns the surface
       // now (it can still open the check-in from the prompt digest). A new
@@ -1456,13 +1475,23 @@ function coachApp() {
       // connection that never establishes is covered too (AC3).
       this.armWatchdog(epoch, index);
 
+      // Server-issued thread handoff (#560 AC2): once the active thread id
+      // is known it always rides the stream request; it is omitted only in
+      // the initial unknown (null) case so the server resolves or opens the
+      // athlete's active thread. The server stays fail-closed on unknown
+      // (404) or archived (409) ids — the client never retries with a
+      // different id.
+      const payload = {
+        message: message,
+        briefing: requestBriefing,
+      };
+      if (this.threadId !== null) {
+        payload.thread_id = this.threadId;
+      }
       fetch("/api/agent/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          message: message,
-          briefing: requestBriefing,
-        }),
+        body: JSON.stringify(payload),
         signal: controller.signal,
       })
         .then(async (response) => {
@@ -1931,14 +1960,38 @@ function coachApp() {
       }
     },
 
-    resetChat() {
-      // "New chat" (#351 AC2): the transcript is server-owned, so starting a
-      // fresh chat ARCHIVES the active thread — but only when there is
-      // something to archive and the page owns a memory session. The view
-      // clears first (the reset never waits on the network); the archive
-      // request itself carries no message content.
-      const hadConversation = this.messages.length > 0;
+    async resetChat() {
+      // "New chat" (#351 AC2; deterministic handoff #560 AC3-AC5): the
+      // transcript is server-owned, so starting a fresh chat AWAITS the
+      // reset that archives the active thread and returns a fresh
+      // server-issued thread id — whenever restore is enabled, even with an
+      // empty local transcript. Nothing clears before a successful response;
+      // while the request is in flight resetInFlight disables New chat/send.
+      // On failure the transcript, thread id and composer stay intact
+      // behind the static value-free banner; the client never logs or falls
+      // back to another thread.
+      if (this.resetInFlight) {
+        return;
+      }
       this.finishStream();
+      if (this.conversationRestoreEnabled) {
+        this.resetInFlight = true;
+        let body = null;
+        try {
+          body = await this.archiveConversation();
+        } finally {
+          this.resetInFlight = false;
+        }
+        if (!body) {
+          return;
+        }
+        if (typeof body.thread_id !== "number") {
+          this.errorBanner = ARCHIVE_FAILED_BANNER;
+          this.errorBannerSignin = false;
+          return;
+        }
+        this.threadId = body.thread_id;
+      }
       this.messages = [];
       this.thoughts = [];
       this.tools = [];
@@ -1988,9 +2041,6 @@ function coachApp() {
       // otherwise a follow paused on the old transcript would leak into
       // the new one (AC2).
       this.stickToBottom = true;
-      if (hadConversation && this.conversationRestoreEnabled) {
-        this.archiveConversation();
-      }
     },
 
     // ------------------------------------------------------------------
@@ -2025,6 +2075,10 @@ function coachApp() {
           if (this.streaming || this.messages.length > 0) {
             return;
           }
+          // Adopt the server-issued active thread id even when the restored
+          // transcript is empty (#560 AC1): the id is the handoff token for
+          // the next stream request.
+          this.threadId = typeof body.thread_id === "number" ? body.thread_id : null;
           // The restored transcript IS the active transcript: follow it to
           // its end before the transcript watcher scrolls.
           this.stickToBottom = true;
@@ -2039,23 +2093,28 @@ function coachApp() {
     },
 
     archiveConversation() {
-      // Archive the active thread behind "New chat" (AC2). Fire-and-forget:
-      // the view already cleared, so a slow archive never blocks the reset.
-      // A failure stays visible in the non-blocking banner (a reload
-      // rehydrates the surviving thread — the memory is not silently lost).
-      fetch("/api/conversation/reset", {
+      // Archive the active thread behind "New chat" (AC2; awaited by
+      // resetChat since #560). Body-less POST; resolves to the parsed reset
+      // body on success or null on failure. A failure stays visible in the
+      // static value-free banner and the caller preserves the current view
+      // untouched (a reload rehydrates the surviving thread — no silent
+      // loss and no console output).
+      return fetch("/api/conversation/reset", {
         method: "POST",
         cache: "no-store",
       })
         .then((response) => {
-          if (response.ok) {
-            return;
+          if (!response.ok) {
+            this.errorBanner = ARCHIVE_FAILED_BANNER;
+            this.errorBannerSignin = response.status === 401;
+            return null;
           }
-          this.errorBanner = ARCHIVE_FAILED_BANNER;
-          this.errorBannerSignin = response.status === 401;
+          return response.json();
         })
         .catch(() => {
           this.errorBanner = ARCHIVE_FAILED_BANNER;
+          this.errorBannerSignin = false;
+          return null;
         });
     },
 

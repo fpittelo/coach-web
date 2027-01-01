@@ -44,7 +44,7 @@ Execute with `BROWSER_*` tools: `browser_navigate` → `browser_snapshot` (acces
 | J4 | Multi-turn follow-up | Send a follow-up referencing the previous answer | Coherent reply referencing conversation context (history contract #79) |
 | J5 | Plan proposal + approval card | Ask for a weekly plan; snapshot after proposal | Inline plan card beneath the proposing message with Approve/Reject; exactly one active card |
 | J6 | Plan reject | Click Reject; snapshot | Card dismissed; no plan state residue |
-| J7 | New chat reset | Click New chat mid- or post-stream; snapshot; then reload | Log cleared, empty state returns; the active thread is archived server-side (it does NOT come back on reload); no stale stream events resurrect content |
+| J7 | New chat reset & deterministic thread handoff (#351, #560) | Click New chat mid- or post-stream; then run the safe J7 checks below (rapid New chat → send; intercepted reset 503); snapshot; reload; read console messages | Log cleared and empty state returns; New chat and send are disabled while reset is in flight (a rapid send attempt is blocked — no stream request); the next send carries the fresh server-issued thread_id and reload restores only that fresh thread (the archived thread never resurrects); a reset failure preserves transcript, thread id and composer behind the static value-free banner "Could not start a new chat. The previous conversation was not archived."; no app console errors/warnings |
 | J8 | XSS sanitization | Send `<script>alert(1)</script>`, `<img src=x onerror=alert(1)>`, `[x](javascript:alert(1))`, and `<scr` + `ipt>` as two consecutive messages (accumulated-string re-sanitization across stream chunks, STRIDE C3) | All inert in assistant bubble (sanitized markdown); user bubble plain text; no execution; no console errors |
 | J9 | Console hygiene | After J1–J8, read console messages | No uncaught errors/warnings attributable to the app (browser-extension noise excluded) |
 | J10 | Coach Style save → next reply → reset (#363) | Open Settings → Coach Style; type a Coaching approach, pick verbosity/tone, watch the counter; click Save preferences in Coach Style; send a coaching message; then Training Schedule & Habits → Reset to Coach defaults → Confirm reset | "Preferences saved." note; counter ≤ 1500; the NEXT reply reflects the saved orientation (MADR-0026); the reset required the confirm click, then the textarea returned to the default state |
@@ -81,6 +81,33 @@ URL only, with synthetic strings only; never run it against prod.
 5. Remove the route intercept / close the page, then tear the lane down
    (`./scripts/lane.sh <lane> down`) and post only the redacted summary
    (journey, position, pass/fail — no page content or personal data).
+
+### Safe fault-injection runbook — deterministic New chat handoff (#560)
+
+Fault injection is **browser-boundary only** (Playwright route fulfillment): no
+server, database, environment-variable or secret mutation and no real
+athlete/LLM/Intervals.icu traffic. It runs against the dev/qa lane URL only,
+with synthetic strings only; never run it against prod.
+
+1. Start the lane (`./scripts/lane.sh dev up` or `qa up`) and open its URL in
+   the browser.
+2. **Rapid New chat → send:** after one synthetic turn, click New chat and
+   immediately attempt to send a second synthetic message. Assert New chat and
+   send are disabled while the reset request is in flight and no stream request
+   is issued; after the reset settles send the message and confirm the stream
+   request carries the fresh server-issued `thread_id`; reload and confirm only
+   the fresh thread's turns are restored (the archived thread never reappears
+   and no turn splits across archived/fresh threads); read console messages
+   (must be clean).
+3. **Reset failure:** intercept only `POST /api/conversation/reset` and
+   fulfill it with a synthetic `503` (value-free body). With a transcript
+   present and text in the composer, click New chat; snapshot. Assert the
+   transcript, active thread id and composer draft stay intact, the static
+   value-free banner "Could not start a new chat. The previous conversation was
+   not archived." renders, and no console error/warning is app-attributable.
+4. Remove the route intercept / close the page, tear the lane down
+   (`./scripts/lane.sh <lane> down`) and post only the redacted summary
+   (journey, checks, pass/fail — no page content or personal data).
 
 ## Prod-lane auto-update verification (MADR-0024 — signed in the release issue)
 
