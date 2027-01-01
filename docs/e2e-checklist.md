@@ -84,33 +84,43 @@ URL only, with synthetic strings only; never run it against prod.
 
 ### Manual browser voice dictation evidence matrix (#563, MADR-0047)
 
-**Release blocker.** Phase-1 browser dictation is not release-ready until
-this matrix is executed with **synthetic, non-sensitive dictation** in every
-browser claimed as supported, redacted evidence is attached to the issue/PR,
-and each row is recorded (never with sensitive audio, personal/health
-dictation, tokens or unredacted snapshots). Feature detection proves API
-presence only — do not infer locality, privacy behavior or a support matrix
-from it, DevTools or CSP. Record **not determined** when vendor audio routing
-or the recognition provider is not observable.
+**Evidence status:** AC9 merge/closeout-review evidence is complete with the
+explicit PO residual decision and security concurrence linked below. This is
+**not production release/deploy approval**; #571/#572 remain independent
+blockers. No browser support matrix is claimed. Every browser claimed as
+supported in future requires its own completed row and current official vendor
+terms. Use only synthetic, non-sensitive dictation and redacted evidence;
+record **not determined** when vendor routing or the recognition provider is
+unobservable. Feature detection, DevTools and CSP do not prove locality or
+privacy behavior.
 
-| Evidence area | Required record |
-| :--- | :--- |
-| Environment | Browser/version/OS, secure context, language and relevant settings; exact vendor terms for every browser claimed as supported |
-| Notice and consent | Inline notice visible before first capture after each page load; Start acknowledges and starts; Cancel starts nothing and returns focus to the mic; fresh explicit mic click for every later session; acknowledgement is volatile (not persisted) |
-| Permission | Microphone grant, denial and revocation behavior with static owner-safe messaging |
-| Availability | Unsupported/insecure-context state: disabled mic, static honest explanation, no recognition attempt or permission prompt; typed fallback remains |
-| Transcript behavior | Interim/final composition, preservation of text present at dictation start, clean spacing, empty-result no-op, live interim in disabled textarea, Stop commits a final delivered before onend, Stop/edit/Cancel behavior |
-| Send boundary | No auto-send; recognition callbacks never submit; exactly one existing same-origin `POST /api/agent/stream` after explicit Send and after Enter |
-| Empty submit (interim-only) | Interim-only submit invalidates/aborts and discards interim first, re-checks `input.trim()`, and sends zero POST |
-| Lifecycle invalidation | Submit, stream start, reset/new chat, pagehide and helper cancellation invalidate before `abort()`; late result/error/end callbacks are ignored; planned aborts are silent |
-| Errors and restart | Static mappings for not-allowed, service-not-allowed, no-speech, network, audio-capture, language-not-supported and generic failures; no automatic restart or permission-prompt loop |
-| Stop residual (missing-onend watch) | Watch for a browser that does not fire `onend` after Stop; record any persistent stopping lock as residual evidence and file a follow-up — phase 1 adds no timeout/fallback state machine |
-| Network timing | No Coach Web request during recognition; only the existing same-origin POST after explicit Send/Enter |
-| Vendor routing | Observed browser/OS recognition provider and applicable terms, or **not determined** when unobservable; never inferred from DevTools or CSP |
+| Evidence area | Required record | Disposition / evidence |
+| :--- | :--- | :--- |
+| Environment | Browser/version/OS, secure context, language and relevant settings; exact vendor terms for every browser claimed as supported | **Pass for the attested environment only** — Chrome 159.0.8154.113 (Official Build, 64-bit), Windows 11 26H2, `http://127.0.0.1:8100`, `en-US`; [PO attestation][ac9-attestation] and [PO residual decision][ac9-po-residual]. **No support claim**; current official terms are required before any future support claim. |
+| Notice and consent | Inline notice visible before first capture after each page load; Start acknowledges and starts; Cancel starts nothing and returns focus to the mic; fresh explicit mic click for every later session; acknowledgement is volatile (not persisted) | **Pass (harness + PO attestation)** — [harness evidence][ac9-harness] and [PO residual decision][ac9-po-residual]. |
+| Permission | Microphone grant, denial and revocation behavior with static owner-safe messaging | **PO-accepted residual** — real grant/denial/revocation and resulting static messages were not tested; [PO residual decision][ac9-po-residual] and [security concurrence][ac9-security]. |
+| Availability | Unsupported/insecure-context state: disabled mic, static honest explanation, no recognition attempt or permission prompt; typed fallback remains | **Pass (simulated only)** for unsupported/insecure fallback — [harness evidence][ac9-harness]. **PO-accepted residual** for non-simulated behavior — [PO residual decision][ac9-po-residual] and [security concurrence][ac9-security]. |
+| Transcript behavior | Interim/final composition, preservation of text present at dictation start, clean spacing, empty-result no-op, live interim in disabled textarea, Stop commits a final delivered before onend, Stop/edit/Cancel behavior | **Pass (deterministic harness + PO attestation)** — [harness evidence][ac9-harness] and [PO residual decision][ac9-po-residual]. |
+| Send boundary | No auto-send; recognition callbacks never submit; exactly one existing same-origin `POST /api/agent/stream` after explicit Send and after Enter | **Pass (deterministic harness)** — [harness evidence][ac9-harness]. |
+| Empty submit (interim-only) | Interim-only submit invalidates/aborts and discards interim first, re-checks `input.trim()`, and sends zero POST | **Pass (deterministic harness)** — [harness evidence][ac9-harness]. |
+| Lifecycle invalidation | Submit, stream start, reset/new chat, pagehide and helper cancellation invalidate before `abort()`; late result/error/end callbacks are ignored; planned aborts are silent | **Pass (deterministic harness)** — [harness evidence][ac9-harness]. |
+| Errors and restart | Static mappings for not-allowed, service-not-allowed, no-speech, network, audio-capture, language-not-supported and generic failures; no automatic restart or permission-prompt loop | **Pass (simulated static mappings)** — [harness evidence][ac9-harness]. **PO-accepted residual** for non-simulated unsupported/error/no-restart behavior — [PO residual decision][ac9-po-residual] and [security concurrence][ac9-security]. |
+| Stop residual (missing-onend watch) | Watch for a browser that does not fire `onend` after Stop; record any persistent stopping lock as residual evidence and file a follow-up — phase 1 adds no timeout/fallback state machine | **Pass (simulated watch only)** — [harness evidence][ac9-harness]. **PO-accepted residual** for the real-browser missing-`onend` watch — [PO residual decision][ac9-po-residual] and [security concurrence][ac9-security]. No timeout framework added. |
+| Network timing | No Coach Web request during recognition; only the existing same-origin POST after explicit Send/Enter | **Pass (real Chromium no-request check + deterministic POST harness)** — [harness evidence][ac9-harness]. |
+| Vendor routing | Observed browser/OS recognition provider and applicable terms, or **not determined** when unobservable; never inferred from DevTools or CSP | **Not determined** — no provider, locality, retention, region or vendor-privacy claim and no support matrix. Current official terms are indispensable before any future support claim. |
 
-**Evidence status:** pending manual execution — blocks release until completed
-and attached to #563 (redacted summary only). Every browser claimed as
-supported must carry its own completed row.
+**Provenance and SHA boundary:** the [PO residual decision][ac9-po-residual]
+and [security concurrence][ac9-security] bind implementation head
+`667d358da20007d38bf8e2a2431979cdcb25ae2e`. Harness/simulated passes are not
+represented as real-browser passes, and residual rows are not marked simply
+Pass. The documentation-only checklist head's SHA carry-forward is recorded
+separately in the PR #574 conversation. Production release/deploy remains
+blocked by #571/#572.
+
+[ac9-attestation]: https://github.com/fpittelo/coach-web/pull/574#issuecomment-8286310060
+[ac9-po-residual]: https://github.com/fpittelo/coach-web/pull/574#issuecomment-8286348190
+[ac9-security]: https://github.com/fpittelo/coach-web/pull/574#issuecomment-8286370312
+[ac9-harness]: https://github.com/fpittelo/coach-web/pull/574#issuecomment-8284850497
 
 ### Safe fault-injection runbook — deterministic New chat handoff (#560)
 
