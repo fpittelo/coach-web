@@ -75,6 +75,16 @@ graph LR
 | **Ephemeral storage** | No persistent client-side storage. No `localStorage`, no `IndexedDB`; the only cookies are the short-lived session and OIDC-state cookies (identity binding, never biometric data) |
 | **Single-tenant** | The whitelist admits exactly one Google account; no roles, no multi-user model |
 
+### Proposed Browser Dictation Boundary ([MADR-0047](adr/0047-browser-voice-dictation.md))
+
+**Status:** `proposed`, not implemented; #563 remains blocked until the actual MADR is explicitly PO-accepted, indexed, merged, and closed.
+
+- **Data flow:** browser microphone → browser/OS recognition (on-device or vendor-hosted; locality **not determined**) → recognition text only in the composer → user review/edit → explicit Send/Enter → existing single dispatch to `POST /api/agent/stream` → existing OpenRouter/routed-LLM processing → existing encrypted transcript and retention flow. Recognition callbacks never send.
+- **Consent:** fresh explicit opt-in for every recognition session; the first microphone click after each page load opens an acknowledged inline notice and starts no capture. No background listening, wake word, automatic restart, or auto-send.
+- **Coach Web boundary:** Coach Web adds no raw-audio receipt, upload, storage, or dictation-specific audio/transcript logging. The browser/OS vendor may be an additional processor/subprocessor; its locality, retention, logging, training, subprocessors, and region vary by browser/OS/version/language/settings and are not verified by Coach Web.
+- **Residual limitations:** vendor-side copies are outside Clear memory/purge and deletion is governed by vendor terms. Speech-to-text mistakes create a repudiation/audit limitation because the stored turn is the reviewed text, not the original audio.
+- **Claim and evidence discipline:** no claim of local-only/on-device processing, zero vendor retention/logging/training, Swiss-only processing, CSP as a recognition-privacy control, or Clear memory deleting vendor copies. No browser support matrix is claimed until the #563 manual matrix and applicable vendor terms are complete. Unobservable vendor routing is recorded **not determined**, never inferred from feature detection, DevTools, or CSP.
+
 ---
 
 ## Cloud Run Zero-Trust Access & Edge Posture (MADR-0027; verified #317)

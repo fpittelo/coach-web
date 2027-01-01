@@ -146,6 +146,44 @@ sequenceDiagram
 
 ---
 
+### 1.4 Scenario: Proposed Browser Dictation & Review-Before-Send ([MADR-0047](../../adr/0047-browser-voice-dictation.md))
+
+- **Status:** `proposed`, not implemented; #563 remains blocked until the actual MADR is explicitly PO-accepted, indexed, merged, and closed.
+- **Trigger / preconditions:** secure context and an available browser `SpeechRecognition` implementation; fresh explicit opt-in for every session; acknowledged inline notice before the first capture after each page load.
+
+```mermaid
+sequenceDiagram
+    actor Athlete as @fpittelo
+    participant Composer as Browser Composer
+    participant Speech as Browser/OS Recognition
+    participant App as FastAPI
+    participant LLM as OpenRouter / routed LLM
+    participant Store as Encrypted Transcript
+
+    Athlete->>Composer: Microphone click (first after page load)
+    Composer-->>Athlete: Inline privacy notice — no audio capture
+    Athlete->>Composer: Explicit Start dictation
+    Composer->>Speech: Start fresh recognition session
+    Speech->>Speech: Audio processed on-device or by vendor (not determined)
+    Speech-->>Composer: Interim/final recognition text only
+    Athlete->>Composer: Review and edit text
+    alt Cancel, reset, pagehide, stream or helper cancellation
+        Composer->>Speech: Invalidate generation before abort()
+        Speech-->>Composer: Late callbacks ignored
+    else Interim-only Submit
+        Composer->>Speech: Invalidate and discard interim text
+        Composer->>Composer: Re-check input.trim() = empty — zero POST
+    else Explicit Send/Enter with reviewed non-empty text
+        Composer->>App: Existing POST /api/agent/stream exactly once
+        App->>LLM: Existing sanitized chat flow
+        App->>Store: Existing Fernet-encrypted transcript flow
+    end
+```
+
+- **Postconditions / failure modes:** no Coach Web request occurs during recognition and no raw audio is received, uploaded, stored, or logged by Coach Web. There is no auto-send, background listening, or automatic restart. Static errors preserve typed fallback; submit/reset/stream/pagehide/helper cancellation invalidates before `abort()` and ignores late callbacks. Vendor copies are outside Clear memory/purge, and the stored turn is reviewed text rather than original audio (repudiation/audit limitation). If vendor routing is unobservable, evidence records **not determined**; no locality, retention, region, or support claim is inferred from feature detection, DevTools, or CSP.
+
+---
+
 ## 2. Deployment View
 
 ### 2.1 Production Topology — GCP Cloud Run (`coach-web-509209`, `europe-west6`)

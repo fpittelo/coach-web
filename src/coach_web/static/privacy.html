@@ -75,8 +75,40 @@
           Processing relies on Google Cloud Platform (hosting, Google OIDC and IAP
           authentication), Intervals.icu (training and wellness data source), and
           OpenRouter together with the routed large-language-model providers used to
-          generate coaching responses. These providers may process data outside
-          Switzerland; only the minimum necessary content is sent for each request.
+          generate coaching responses. This list is non-exhaustive: when you use
+          optional browser dictation, the speech-recognition provider used by your
+          browser, operating system or device (for example Google for Chrome) may
+          additionally act as a processor or sub-processor for the dictated audio.
+          These providers may process data outside Switzerland; only the minimum
+          necessary content is sent for each request.
+        </p>
+      </section>
+
+      <section class="legal__section" aria-labelledby="browser-dictation">
+        <h2 id="browser-dictation">Optional browser voice dictation</h2>
+        <p>
+          Browser dictation is optional and uses your browser's SpeechRecognition
+          implementation. Depending on your browser, operating system, version,
+          language and settings, microphone audio may be processed on-device or sent
+          to a browser or operating-system vendor's speech-recognition service; for
+          example, Chrome may send audio to Google. That vendor may therefore be an
+          additional processor or sub-processor for dictated audio, governed by its
+          own terms, including retention and deletion.
+        </p>
+        <p>
+          Coach Web does not receive, upload, store or log raw audio; it receives
+          only the recognized text in the composer. No text is sent to Coach until
+          you explicitly select Send or press Enter. Every recognition session is
+          explicit opt-in: the first capture after each page load requires an
+          acknowledged inline notice, and there is no background listening or auto-send.
+          Submitted text follows the existing OpenRouter and routed
+          large-language-model processing and the encrypted chat-retention policy
+          described below.
+        </p>
+        <p>
+          Browser and vendor retention and deletion are governed by the vendor's
+          terms. The Coach Web <strong>Clear memory</strong> control does not delete
+          any vendor-side copies.
         </p>
       </section>
 
