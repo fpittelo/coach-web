@@ -146,9 +146,9 @@ sequenceDiagram
 
 ---
 
-### 1.4 Scenario: Proposed Browser Dictation & Review-Before-Send ([MADR-0047](../../adr/0047-browser-voice-dictation.md))
+### 1.4 Scenario: Accepted Browser Dictation & Review-Before-Send ([MADR-0047](../../adr/0047-browser-voice-dictation.md))
 
-- **Status:** `proposed`, not implemented; #563 remains blocked until the actual MADR is explicitly PO-accepted, indexed, merged, and closed.
+- **Status:** accepted decision, not implemented; #563 remains blocked until #562 is merged and closed, then separately promoted with its implementation and evidence gates.
 - **Trigger / preconditions:** secure context and an available browser `SpeechRecognition` implementation; fresh explicit opt-in for every session; acknowledged inline notice before the first capture after each page load.
 
 ```mermaid

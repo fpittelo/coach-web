@@ -1,12 +1,14 @@
 # MADR-0047: Browser voice dictation
 
-- **Status:** proposed
+- **Status:** accepted
 - **Date:** 2027-01-01
-- **Deciders:** @architect (author), @fpittelo (PO option selection; acceptance of this actual MADR is pending), @developer (technical consensus), @cyber-security (binding conditions)
+- **Deciders:** @architect (author), @fpittelo (PO), @developer (technical consensus), @cyber-security (binding conditions)
+
+> **Acceptance record:** @fpittelo explicitly accepted the actual MADR as written on 2027-01-01 at commit `81961d24f2973c552614d1f859aecc44877064de` ([PR #570 comment 8283346519](https://github.com/fpittelo/coach-web/pull/570#issuecomment-8283346519)). This records the acceptance referenced by the draft's pending-acceptance note; it is not release/deploy authority or a waiver of #563's implementation and evidence gates.
 
 ## Context
 
-Coach Web has a disabled microphone placeholder in the existing chat composer. Issue #206 previously abandoned voice input because Chrome's Web Speech API can send audio to Google. On 2027-01-01, after being reminded of that decision and the possible audio egress, @fpittelo explicitly selected **Browser dictation** and accepted possible browser/OS-vendor audio processing for this single-owner application. That option selection is the informed risk choice required to reopen the subject; it is **not** acceptance of this actual MADR, which remains `proposed` until separately accepted.
+Coach Web has a disabled microphone placeholder in the existing chat composer. Issue #206 previously abandoned voice input because Chrome's Web Speech API can send audio to Google. On 2027-01-01, after being reminded of that decision and the possible audio egress, @fpittelo explicitly selected **Browser dictation** and accepted possible browser/OS-vendor audio processing for this single-owner application. That option selection was the informed risk choice required to reopen the subject; the actual MADR was separately reviewed and explicitly accepted as recorded above.
 
 Phase 1 proposes dictation into the existing composer while Coach continues to answer in chat. Dictated text must remain reviewable and editable, and nothing may be sent until explicit Send/Enter. Phase-2 spoken Coach replies are a separate, unscheduled story (#564). The delivery constraints are KIS/YAGNI, Swiss nLPD transparency, explicit consent, preservation of the existing single-send path, and no new backend audio surface.
 

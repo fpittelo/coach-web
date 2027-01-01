@@ -75,9 +75,9 @@ graph LR
 | **Ephemeral storage** | No persistent client-side storage. No `localStorage`, no `IndexedDB`; the only cookies are the short-lived session and OIDC-state cookies (identity binding, never biometric data) |
 | **Single-tenant** | The whitelist admits exactly one Google account; no roles, no multi-user model |
 
-### Proposed Browser Dictation Boundary ([MADR-0047](adr/0047-browser-voice-dictation.md))
+### Accepted Browser Dictation Boundary ([MADR-0047](adr/0047-browser-voice-dictation.md))
 
-**Status:** `proposed`, not implemented; #563 remains blocked until the actual MADR is explicitly PO-accepted, indexed, merged, and closed.
+**Status:** accepted decision, not implemented; #563 remains blocked until #562 is merged and closed, then separately promoted with its implementation and evidence gates.
 
 - **Data flow:** browser microphone → browser/OS recognition (on-device or vendor-hosted; locality **not determined**) → recognition text only in the composer → user review/edit → explicit Send/Enter → existing single dispatch to `POST /api/agent/stream` → existing OpenRouter/routed-LLM processing → existing encrypted transcript and retention flow. Recognition callbacks never send.
 - **Consent:** fresh explicit opt-in for every recognition session; the first microphone click after each page load opens an acknowledged inline notice and starts no capture. No background listening, wake word, automatic restart, or auto-send.
