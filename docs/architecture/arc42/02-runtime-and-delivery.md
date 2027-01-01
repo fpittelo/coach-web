@@ -108,6 +108,7 @@ sequenceDiagram
 ```
 
 - **Synchronous Purge Guarantee (`C5`):** `POST /api/conversation/purge` commits the scoped SQLite deletion and awaits an immediate `publish_now()` overwrite before returning `200`; if snapshot publication fails or is disabled, the endpoint returns a static redacted `503` so erase confirmation is never reported ahead of durable cloud overwrite.
+- **Startup Retention Sweep Ordering (#568):** app lifespan readiness awaits the initial retention sweep **attempt** before yielding; initial errors remain nonfatal (class-name-only redaction), and fail-closed startup semantics are pending #571.
 
 ---
 

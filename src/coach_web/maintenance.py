@@ -59,7 +59,7 @@ _BACKUP_SUFFIX = ".backup"
 """Suffix appended to the default backup artifact path."""
 
 PURGE_INTERVAL_SECONDS = 24 * 60 * 60
-"""In-app conversation retention sweep interval (#548): once at startup, then daily."""
+"""In-app conversation retention sweep interval (#548): awaited at startup, then daily."""
 
 
 def _backup_key() -> bytes:
@@ -244,12 +244,14 @@ def purge_conversations(
 class ConversationRetentionCoordinator:
     """In-app daily conversation retention sweep (MADR-0025 C6, #548).
 
-    Started by the app lifespan: runs :func:`sweep_expired_conversations`
-    once at startup (inside the background task, never blocking readiness)
-    and then every :data:`PURGE_INTERVAL_SECONDS` (24 h). Failures are
+    Started by the app lifespan: awaits the initial
+    :func:`sweep_expired_conversations` attempt before creating the periodic
+    task, so readiness waits for that attempt, then runs every
+    :data:`PURGE_INTERVAL_SECONDS` (24 h). Initial and periodic failures are
     logged as the exception class name only (#371 redaction contract) and
-    never crash the app; the next interval still runs. ``stop()`` cancels
-    and awaits the task cleanly on shutdown.
+    remain nonfatal; fail-closed startup semantics are pending #571. The next
+    interval still runs. ``stop()`` cancels and awaits the task cleanly on
+    shutdown.
     """
 
     def __init__(
@@ -272,8 +274,9 @@ class ConversationRetentionCoordinator:
         return self._task is not None and not self._task.done()
 
     async def start(self) -> None:
-        """Start the background sweep loop once (idempotent while running)."""
+        """Await the initial sweep attempt, then start the periodic loop once."""
         if self._task is None or self._task.done():
+            await self._run_sweep()
             self._task = asyncio.get_running_loop().create_task(self._loop())
 
     async def stop(self) -> None:
@@ -287,8 +290,8 @@ class ConversationRetentionCoordinator:
 
     async def _loop(self) -> None:
         while True:
-            await self._run_sweep()
             await asyncio.sleep(self._interval_seconds)
+            await self._run_sweep()
 
     async def _run_sweep(self) -> None:
         try:
