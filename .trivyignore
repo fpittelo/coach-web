@@ -97,11 +97,12 @@ CVE-2026-154740
 # libsqlite3-0 (3.46.1-7+deb13u2, debian 13.8 trixie): CVE-2026-159452 heap
 # buffer overflow (CWE-787) in fts5PoslistFilterCallback() via FTS5 position
 # lists with incomplete varints (#566). Upstream fixed in SQLite 3.55.0
-# (commit fce5d438, 2026-12-24); Debian trixie and trixie-security ship
-# 3.46.1-7+deb13u2 as vulnerable, tagged <no-dsa> (minor) — the fix exists only
-# in forky/sid 3.55.0-1, so no python:3.12-slim digest is CVE-clean and no
-# supported upgrade path exists (in-image apt-cache policy: installed ==
-# candidate 3.46.1-7+deb13u2, measured 2027-01-01; sid/forky is out of bounds).
+# (released 2026-12-07; commit fce5d438, 2026-12-04); Debian trixie and
+# trixie-security ship 3.46.1-7+deb13u2 as vulnerable, tagged <no-dsa> (minor)
+# — the fix exists only in forky/sid 3.55.0-1, so no python:3.12-slim digest
+# is CVE-clean and no supported upgrade path exists (in-image apt-cache
+# policy: installed == candidate 3.46.1-7+deb13u2, measured 2027-01-01;
+# sid/forky is out of bounds).
 # Trigger: an FTS5 virtual table (malformed index or a shadow-table write)
 # plus a column-filtered MATCH query. Unreachable: the migrated schema has no
 # FTS5/virtual/shadow table (pinned against an explicit table allowlist by
