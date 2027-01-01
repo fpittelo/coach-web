@@ -49,8 +49,38 @@ Execute with `BROWSER_*` tools: `browser_navigate` → `browser_snapshot` (acces
 | J9 | Console hygiene | After J1–J8, read console messages | No uncaught errors/warnings attributable to the app (browser-extension noise excluded) |
 | J10 | Coach Style save → next reply → reset (#363) | Open Settings → Coach Style; type a Coaching approach, pick verbosity/tone, watch the counter; click Save preferences in Coach Style; send a coaching message; then Training Schedule & Habits → Reset to Coach defaults → Confirm reset | "Preferences saved." note; counter ≤ 1500; the NEXT reply reflects the saved orientation (MADR-0026); the reset required the confirm click, then the textarea returned to the default state |
 | J11 | Conversation memory: rehydrate, archive, purge (#351) | After J3, reload `/`; snapshot. Then Settings → Data & Privacy → Clear memory (do not confirm yet); snapshot. Press Escape; re-open; click Cancel; re-open; click Delete memory permanently | Reload restores the same transcript in order with no duplication or fabricated receipt times; "Clear memory" states that it permanently deletes every thread and message; the dialog's Cancel holds the default focus, Escape and Cancel leave the transcript intact, and only the confirm deletes it (empty state afterwards) |
+| J12 | Conversation persistence warning frames (#559, MADR-0025 C3/C7) | With the lane serving at `127.0.0.1:<port>`, use the safe browser-boundary fault-injection runbook below for BOTH positions (A: `warning → token → done`; B: `token → done → warning`); send one synthetic message per position; snapshot; then read console messages | Both positions render the static value-free banner "Conversation memory is unavailable — this conversation is not being saved."; the streamed reply stays intact and the composer is released; the synthetic server `message` canary is never rendered; no console errors/warnings |
 
 **Pass criterion:** every journey's snapshot assertions hold and J9 is clean. A failed journey blocks sign-off and is filed as `type::bug` with the snapshot excerpt.
+
+### Safe fault-injection runbook — persistence warning frames (#559)
+
+Fault injection is **browser-boundary only** (Playwright route fulfillment): no
+server, database, environment-variable or secret mutation, no new endpoint,
+and no real athlete/LLM/Intervals.icu traffic. It runs against the dev/qa lane
+URL only, with synthetic strings only; never run it against prod.
+
+1. Start the lane (`./scripts/lane.sh dev up` or `qa up`) and open its URL in
+   the browser.
+2. Intercept only `POST /api/agent/stream` in the browser session and fulfill
+   it with synthetic SSE frames. Do **not** modify any other request. The
+   warning frame shape/order is the server contract pinned by
+   `tests/test_conversation_api.py::TestC7Degrade`; the `message` value is a
+   synthetic canary (e.g. `"CANARY-SERVER-TEXT"`) that must never appear.
+   - **Position A (pre-stream warning):**
+     `event: warning` (`code: conversation_persistence_degraded`), then
+     `event: token` (synthetic reply text), then `event: done`.
+   - **Position B (post-done trailing warning):**
+     `event: token` (synthetic reply text), then `event: done`, then
+     `event: warning` (same fixed code).
+3. For each position: type a synthetic message and send; wait for the stream
+   to finish; snapshot the accessibility tree and read console messages.
+4. Assert both runs: the banner text is the static client string above
+   (never the canary), the synthetic reply is rendered intact, the composer
+   is enabled again promptly, and no console error/warning is app-attributable.
+5. Remove the route intercept / close the page, then tear the lane down
+   (`./scripts/lane.sh <lane> down`) and post only the redacted summary
+   (journey, position, pass/fail — no page content or personal data).
 
 ## Prod-lane auto-update verification (MADR-0024 — signed in the release issue)
 

@@ -196,6 +196,22 @@ const ARCHIVE_FAILED_BANNER =
   "Could not start a new chat. The previous conversation was not archived.";
 const PURGE_FAILED_MESSAGE = "Could not clear memory. Try again.";
 
+// Conversation persistence degrade warning (#559, MADR-0025 C3/C7): the
+// server emits a redacted `warning` frame with this fixed code (available
+// before the stream or as a trailing frame after `done`). The client renders
+// only this static, value-free string keyed by the code — never the server's
+// message, transcript content, exception detail or key material (nLPD/#142).
+const CONVERSATION_PERSISTENCE_DEGRADED_CODE = "conversation_persistence_degraded";
+const CONVERSATION_PERSISTENCE_DEGRADED_BANNER =
+  "Conversation memory is unavailable — this conversation is not being saved.";
+
+// Bounded soft-finish window (#559 AC2): after `done` the composer is
+// released immediately, but the same stream's transport stays open briefly
+// for the server's trailing persistence warning frame (emitted after the
+// assistant-write finalization). The timer aborts the transport if it does
+// not close on its own, so a soft-finished connection can never linger.
+const STREAM_TRAILING_WARNING_WINDOW_MS = 5000;
+
 // Auto-follow proximity band (#85): the log follows the stream only while
 // the viewport is within 60 px of the bottom; farther away, following
 // pauses so scrolling up to re-read is never hijacked (AC1). Scrolling
@@ -422,6 +438,14 @@ function coachApp() {
     input: "",
     streaming: false,
     streamEpoch: 0,
+    // Soft-finish / deferred-abort state (#559 AC2): done releases the
+    // composer immediately but keeps the same stream's transport open for a
+    // bounded trailing-warning window. softFinishEpoch names the single
+    // stream epoch still allowed to render a post-done warning.
+    streamSoftFinished: false,
+    softFinishEpoch: 0,
+    deferredController: null,
+    streamAbortTimer: null,
     // Explicit stream phase (#84): idle | waiting | streaming | tooling |
     // error. A plain string guarded by the existing compound checks — no
     // state-machine framework (KIS).
@@ -1362,6 +1386,9 @@ function coachApp() {
       // anything from an older stream; the `this.streaming` half rejects late
       // same-stream events after done/the catch handler ended it. One guard
       // idiom, applied consistently to every stream handler.
+      // A new stream supersedes any previous soft-finish trailing window
+      // (#559 AC3) before its epoch is bumped.
+      this.cancelDeferredAbort();
       this.streamEpoch += 1;
       const epoch = this.streamEpoch;
       this.streaming = true;
@@ -1741,6 +1768,30 @@ function coachApp() {
           }
         },
 
+        warning: (event) => {
+          // Persistence-degrade warning (#559, MADR-0025 C7): accepted while
+          // this stream is live OR during its bounded post-done soft-finish
+          // window (the server's trailing warning after done). Any other
+          // stream — superseded, reset, deliberately aborted, or a newer
+          // epoch — is rejected so a stale banner can never resurrect.
+          const current = epoch === this.streamEpoch;
+          const live = current && this.streaming;
+          const trailing = current && this.softFinishEpoch === epoch;
+          if (!live && !trailing) {
+            return; // stale event from an ended, aborted or superseded stream
+          }
+          const data = parsePayload(event);
+          // Static client string keyed by the fixed server code only: an
+          // unknown or malformed code never renders server-provided text
+          // (AC3/AC4 — no message, detail, content or key material).
+          if (data.code !== CONVERSATION_PERSISTENCE_DEGRADED_CODE) {
+            return;
+          }
+          // Non-blocking banner; the reply stream is never ended or altered.
+          this.errorBanner = CONVERSATION_PERSISTENCE_DEGRADED_BANNER;
+          this.errorBannerSignin = false;
+        },
+
         done: (event) => {
           if (!this.streaming || epoch !== this.streamEpoch) {
             return; // stale event from an ended or superseded stream
@@ -1765,6 +1816,10 @@ function coachApp() {
           if (this.messages[index].content) {
             this.announce(stripMarkdown(this.messages[index].content));
           }
+          // Soft finish (#559 AC2): release the composer now but keep this
+          // stream's transport open for the bounded trailing-warning window
+          // so a post-done persistence warning frame still renders.
+          this.streamSoftFinished = true;
           this.finishStream();
         },
       };
@@ -1819,6 +1874,21 @@ function coachApp() {
       this.finishStream();
     },
 
+    cancelDeferredAbort() {
+      // Invalidate any pending soft-finish window (#559 AC3): superseding,
+      // reset, deliberate stop/abort, error, watchdog and EOF all end the
+      // single epoch allowed to render a trailing warning.
+      if (this.streamAbortTimer !== null) {
+        clearTimeout(this.streamAbortTimer);
+        this.streamAbortTimer = null;
+      }
+      if (this.deferredController) {
+        this.deferredController.abort();
+        this.deferredController = null;
+      }
+      this.softFinishEpoch = 0;
+    },
+
     finishStream() {
       this.streaming = false;
       this.statusText = "";
@@ -1827,10 +1897,29 @@ function coachApp() {
       // never leave a lingering activity indicator behind.
       this.tools = [];
       this.clearWatchdog();
+      this.cancelDeferredAbort();
       if (this.controller) {
-        this.controller.abort();
-        this.controller = null;
+        if (this.streamSoftFinished) {
+          // Bounded soft finish (#559 AC2): done already released the
+          // composer above; defer the transport abort briefly so a
+          // same-stream trailing warning frame can still be consumed.
+          const controller = this.controller;
+          const epoch = this.streamEpoch;
+          this.controller = null;
+          this.deferredController = controller;
+          this.softFinishEpoch = epoch;
+          this.streamAbortTimer = setTimeout(() => {
+            this.streamAbortTimer = null;
+            this.deferredController = null;
+            this.softFinishEpoch = 0;
+            controller.abort();
+          }, STREAM_TRAILING_WARNING_WINDOW_MS);
+        } else {
+          this.controller.abort();
+          this.controller = null;
+        }
       }
+      this.streamSoftFinished = false;
       // Return focus to the composer (AC4, #86): disabling the textarea
       // on stream start drops focus to <body>; when the stream ends,
       // keyboard users get the composer back without re-tabbing. Focus
