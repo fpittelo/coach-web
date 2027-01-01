@@ -358,3 +358,113 @@ class TestClientContract:
         assert "console." not in script
         assert "errorBanner" not in restore
         assert "statusText" not in restore
+
+
+class TestPersistenceDegradeWarning:
+    """MADR-0025 C3/C7 persistence warning frames (#559).
+
+    The server emits a redacted ``warning`` frame with the fixed code
+    ``conversation_persistence_degraded`` before the stream (user-write
+    failure) or as a trailing frame after ``done`` (assistant-write
+    failure). The client renders only a static client-side string keyed by
+    that code; server-provided text is never rendered, and the reply stream
+    is never ended or altered by a warning.
+    """
+
+    CODE = 'const CONVERSATION_PERSISTENCE_DEGRADED_CODE = "conversation_persistence_degraded";'
+    BANNER = (
+        "const CONVERSATION_PERSISTENCE_DEGRADED_BANNER =\n"
+        '  "Conversation memory is unavailable — this conversation is not being saved.";'
+    )
+
+    def test_prestream_warning_renders_static_banner_without_ending_stream(self) -> None:
+        """AC1/AC4: a live warning sets the static banner only — stream intact."""
+        script = _script()
+        warning = _rule_block(script, "warning: (event) =>")
+        assert warning, "warning handler must exist"
+
+        assert self.CODE in script
+        assert self.BANNER in script
+        assert "this.errorBanner = CONVERSATION_PERSISTENCE_DEGRADED_BANNER" in warning
+        assert "this.errorBannerSignin = false" in warning
+        # The stream and reply are never touched by a warning.
+        assert "this.finishStream()" not in warning
+        assert "this.messages" not in warning
+        assert "this.phase" not in warning
+        assert "this.statusText" not in warning
+        assert "this.streaming =" not in warning
+        # Static client text only: the server message is never rendered.
+        assert "data.message" not in warning
+        assert "data.code !== CONVERSATION_PERSISTENCE_DEGRADED_CODE" in warning
+
+    def test_post_done_warning_uses_a_bounded_soft_finish(self) -> None:
+        """AC2: done releases the composer promptly, then defers the abort."""
+        script = _script()
+        done = _rule_block(script, "done: (event) =>")
+        finish = _rule_block(script, "finishStream()")
+        warning = _rule_block(script, "warning: (event) =>")
+        assert done and finish and warning
+        assert "STREAM_TRAILING_WARNING_WINDOW_MS" in script
+
+        assert "this.streamSoftFinished = true;" in done
+        assert "this.finishStream();" in done
+        assert done.index("this.streamSoftFinished = true;") < done.index("this.finishStream();")
+        # The composer is released before the deferred abort is scheduled.
+        assert "this.streaming = false;" in finish
+        assert finish.index("this.streaming = false;") < finish.index(
+            "STREAM_TRAILING_WARNING_WINDOW_MS"
+        )
+        # The soft-finish branch schedules a bounded abort and keeps the
+        # hard-finish branch's immediate abort.
+        assert "setTimeout(" in finish
+        assert "STREAM_TRAILING_WARNING_WINDOW_MS" in finish
+        assert "controller.abort();" in finish
+        assert "this.controller.abort();" in finish
+        assert "this.controller = null;" in finish
+        assert "this.softFinishEpoch = epoch;" in finish
+        # The warning handler accepts the same stream's trailing window.
+        assert "this.softFinishEpoch === epoch" in warning
+
+    def test_stale_epoch_warnings_cannot_resurrect_the_banner(self) -> None:
+        """AC3: superseded, reset, aborted, malformed or newer epochs bail out."""
+        script = _script()
+        warning = _rule_block(script, "warning: (event) =>")
+        cancel = _rule_block(script, "cancelDeferredAbort()")
+        finish = _rule_block(script, "finishStream()")
+        reset = _rule_block(script, "resetChat()")
+        start = _rule_block(script, "startStream(message)")
+        assert warning and cancel and finish and reset and start
+
+        assert "const current = epoch === this.streamEpoch;" in warning
+        assert "const live = current && this.streaming;" in warning
+        assert "const trailing = current && this.softFinishEpoch === epoch;" in warning
+        assert "if (!live && !trailing)" in warning
+        # Hard finishes (reset/stop/error/watchdog/EOF) invalidate any pending
+        # soft-finish window and abort its transport.
+        assert "this.cancelDeferredAbort();" in finish
+        assert "clearTimeout(this.streamAbortTimer)" in cancel
+        assert "this.deferredController.abort()" in cancel
+        assert "this.softFinishEpoch = 0;" in cancel
+        assert "this.finishStream();" in reset
+        # A new stream supersedes the previous soft-finish window before its
+        # epoch is bumped.
+        assert "this.cancelDeferredAbort();" in start
+        assert start.index("this.cancelDeferredAbort();") < start.index("this.streamEpoch += 1")
+        # Malformed payloads parse to {} and unknown codes are ignored.
+        assert "if (data.code !== CONVERSATION_PERSISTENCE_DEGRADED_CODE)" in warning
+        assert "data.message" not in warning
+
+    def test_warning_rendering_has_no_log_or_dynamic_leakage(self) -> None:
+        """AC4: no console output, transcript content, server text or key material."""
+        script = _script()
+        warning = _rule_block(script, "warning: (event) =>")
+        assert warning
+
+        assert "console." not in script
+        assert "data.message" not in warning
+        assert "data.text" not in warning
+        assert "innerHTML" not in warning
+        # A static literal banner, not an interpolation of server data.
+        assert self.BANNER in script
+        assert "${" not in self.BANNER
+        assert self.CODE in script
