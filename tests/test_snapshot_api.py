@@ -28,7 +28,6 @@ from coach_web.maintenance import (
     STARTUP_DURABILITY_ERROR_MESSAGE,
     ConversationRetentionCoordinator,
     StartupDurabilityError,
-    sweep_expired_conversations,
 )
 from coach_web.microcycle import PlanDraftRow
 from coach_web.snapshot import (
@@ -413,24 +412,58 @@ class TestRetentionTaskRepublish:
         self, migrated_db: Path
     ) -> None:
         """AC3/AC4: memory-only pending is lost; fresh boot-restore re-sweeps."""
-        seed_stale_thread(migrated_db)
-        ciphertext = encrypt_snapshot(str(migrated_db), KEY)
         write_boot_state(migrated_db, BootState(generation=5, publish_enabled=True))
         settings = make_settings(migrated_db, COACH_SNAPSHOT_DEBOUNCE_SECONDS=30.0)
-        store = FakeStore(generation=5, payload=ciphertext)
-        store.failure = SnapshotUnavailable("HTTP 503")
+        store = FakeStore(generation=5)
+        coordinator = SnapshotCoordinator(settings, store=store)
+        retention = ConversationRetentionCoordinator(
+            settings, snapshot_coordinator=coordinator, interval_seconds=60.0
+        )
 
-        # Periodic deletion commits locally, then the publication fails.
-        with pytest.raises(SnapshotUnavailable):
-            asyncio.run(
-                sweep_expired_conversations(str(migrated_db), settings=settings, store=store)
-            )
-        with sqlite3.connect(migrated_db) as conn:
-            assert conn.execute("SELECT COUNT(*) FROM conversation_threads").fetchone()[0] == 0
-        assert store.uploads == []
+        async def _start_and_fail_periodic() -> None:
+            await coordinator.start()
+            await retention.start()
+            # Clean strict initial startup: no deletions, no upload, not dirty.
+            assert store.calls == []
+            assert coordinator.dirty is False
 
-        # Restart: no in-memory dirty/timer survives. Fresh boot-restore
-        # rehydrates the last durable generation (pre-purge rows still there).
+            seed_stale_thread(migrated_db)
+            store.payload = encrypt_snapshot(str(migrated_db), KEY)
+            store.failure = SnapshotUnavailable("HTTP 503")
+            await retention._run_sweep()
+
+            with sqlite3.connect(migrated_db) as conn:
+                assert conn.execute("SELECT COUNT(*) FROM conversation_threads").fetchone()[0] == 0
+            assert store.uploads == []
+            assert store.calls == ["upload:5"]
+            assert coordinator.dirty is True
+            timer = coordinator._timer
+            assert timer is not None
+            assert not timer.done()
+            # Abandon (restart) without coordinator.stop()/flush; cancel only
+            # the registered background tasks after capturing the state.
+            timer.cancel()
+            try:
+                await timer
+            except asyncio.CancelledError:
+                pass
+            task = retention._task
+            if task is not None and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
+        asyncio.run(_start_and_fail_periodic())
+
+        # Restart: a fresh coordinator has no in-memory dirty state or timer.
+        fresh = SnapshotCoordinator(settings, store=store)
+        assert fresh.dirty is False
+        assert fresh._timer is None
+
+        # Fresh boot-restore rehydrates the last durable generation
+        # (pre-purge rows still there).
         store.failure = None
         assert asyncio.run(boot_restore(settings, store=store)) == 0
         assert read_boot_state(migrated_db) == BootState(generation=5, publish_enabled=True)
