@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sqlite3
 import time
 from datetime import UTC, datetime
@@ -19,22 +20,31 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from coach_web.app import PURGE_DURABLE_STORAGE_DETAIL, create_app
+from coach_web.app import PURGE_DURABLE_STORAGE_DETAIL, create_app, lifespan
 from coach_web.config import Settings
 from coach_web.conversation import create_thread
 from coach_web.db import build_db_engine, build_session_factory
-from coach_web.maintenance import ConversationRetentionCoordinator
+from coach_web.maintenance import (
+    STARTUP_DURABILITY_ERROR_MESSAGE,
+    ConversationRetentionCoordinator,
+    StartupDurabilityError,
+)
 from coach_web.microcycle import PlanDraftRow
 from coach_web.snapshot import (
     BootState,
     SnapshotCoordinator,
-    SnapshotStateError,
     SnapshotUnavailable,
     read_boot_state,
     write_boot_state,
 )
 from tests.conftest import TEST_DATA_ENCRYPTION_KEY
-from tests.test_snapshot import BUCKET, OBJECT, FakeStore, GenerationGuardedStore
+from tests.test_snapshot import (
+    BUCKET,
+    OBJECT,
+    BlockingStore,
+    FakeStore,
+    GenerationGuardedStore,
+)
 from tests.test_week_api import WeekHub, _raw_week
 
 KEY = TEST_DATA_ENCRYPTION_KEY
@@ -81,6 +91,25 @@ def seed_thread(db_path: Path) -> int:
     import asyncio
 
     return asyncio.run(_seed())
+
+
+def seed_stale_thread(db_path: Path) -> None:
+    """Insert one thread plus message inactive since year 2000 (purge target)."""
+    stale = "2000-01-01T00:00:00+00:00"
+    with sqlite3.connect(db_path) as conn:
+        thread_id = conn.execute(
+            "INSERT INTO conversation_threads (athlete_id, status, started_at, last_active_at) "
+            "VALUES (1, 'active', ?, ?)",
+            (stale, stale),
+        ).lastrowid
+        assert thread_id is not None
+        conn.execute(
+            "INSERT INTO conversation_messages "
+            "(thread_id, athlete_id, role, content_encrypted, seq, created_at) "
+            "VALUES (?, 1, 'user', 'stale-message-ciphertext', 1, ?)",
+            (thread_id, stale),
+        )
+        conn.commit()
 
 
 APPROVED_WEEK_CONTENT = """# Debrief week
@@ -135,9 +164,85 @@ class TestLifespanCoordinator:
     def test_bucket_without_boot_state_refuses_to_start(self, migrated_db: Path) -> None:
         """Bucket configured + missing state => the app never becomes ready."""
         app = create_app(make_settings(migrated_db))
-        with pytest.raises(SnapshotStateError):
+        with pytest.raises(StartupDurabilityError) as excinfo:
             with TestClient(app):
                 pass  # pragma: no cover - startup raises before the body
+        assert str(excinfo.value) == STARTUP_DURABILITY_ERROR_MESSAGE
+        assert excinfo.value.__cause__ is None
+        assert excinfo.value.__context__ is None
+
+    def test_pre_failed_store_without_deletions_stays_ready(self, migrated_db: Path) -> None:
+        """AC4: a pre-failed store (publish disabled) with zero deletions stays up."""
+        write_boot_state(migrated_db, BootState(generation=0, publish_enabled=False))
+        store = FakeStore(failure=AssertionError("store must not be called"))
+        app, _ = build_app_with_store(migrated_db, store)
+
+        with TestClient(app) as client:
+            assert client.get("/health").status_code == 200
+
+        assert store.calls == []
+
+    async def test_initial_republish_blocks_readiness_until_upload_completes(
+        self, migrated_db: Path
+    ) -> None:
+        """AC1: a required initial republish must complete before the first yield."""
+        seed_stale_thread(migrated_db)
+        write_boot_state(migrated_db, BootState(generation=0, publish_enabled=True))
+        store = BlockingStore(generation=0)
+        app, _ = build_app_with_store(migrated_db, store)
+        lifespan_cm = lifespan(app)
+        startup_task = asyncio.create_task(lifespan_cm.__aenter__())
+        try:
+            await asyncio.wait_for(store.blocked.wait(), timeout=1.0)
+            # The publication is required by the initial sweep: not ready yet.
+            assert not startup_task.done()
+            store.release.set()
+            await asyncio.wait_for(startup_task, timeout=1.0)
+            assert len(store.uploads) == 1
+            assert read_boot_state(migrated_db) == BootState(generation=1, publish_enabled=True)
+        finally:
+            store.release.set()
+            if not startup_task.done():
+                startup_task.cancel()
+                try:
+                    await startup_task
+                except asyncio.CancelledError:
+                    pass
+            elif not startup_task.cancelled() and startup_task.exception() is None:
+                await lifespan_cm.__aexit__(None, None, None)
+
+    def test_initial_republish_failure_aborts_startup_without_retry(
+        self, migrated_db: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """AC3/AC4: committed deletion + failed republish aborts, no retry/dirty."""
+        seed_stale_thread(migrated_db)
+        write_boot_state(migrated_db, BootState(generation=0, publish_enabled=True))
+        store = FakeStore(generation=0)
+        store.failure = SnapshotUnavailable("HTTP 503")
+        app, coordinator = build_app_with_store(migrated_db, store)
+
+        with caplog.at_level(logging.DEBUG):
+            with pytest.raises(StartupDurabilityError) as excinfo:
+                with TestClient(app):
+                    pass  # pragma: no cover - startup aborts before the body
+
+        assert str(excinfo.value) == STARTUP_DURABILITY_ERROR_MESSAGE
+        # Exactly one upload attempt (failed); no same-process retry/cleanup upload.
+        assert store.calls == ["upload:0"]
+        assert store.uploads == []
+        assert coordinator.dirty is False
+        assert coordinator._timer is None
+        assert coordinator.generation == 0
+        assert read_boot_state(migrated_db) == BootState(generation=0, publish_enabled=True)
+        retention = app.state.retention_coordinator
+        assert retention.running is False
+        assert retention._task is None
+        # The local deletion did commit; recovery is a fresh boot, not a retry here.
+        with sqlite3.connect(migrated_db) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM conversation_threads").fetchone()[0] == 0
+        blob = caplog.text
+        assert "purged" not in blob.lower()
+        assert "retention_startup_failed" in blob
 
     def test_shutdown_on_a_clean_instance_uploads_nothing(self, migrated_db: Path) -> None:
         """AC1 (#449): a clean lifespan exit writes nothing, then disposes the engine."""

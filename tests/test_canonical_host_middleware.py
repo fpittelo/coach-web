@@ -9,6 +9,7 @@ probe paths pass untouched, and the middleware is fail-safe (no canonical
 origin derivable, or auth disabled => no redirect).
 """
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -48,7 +49,7 @@ def _app(**overrides: Any) -> Any:
 class TestRedirect:
     """Non-canonical hosts are normalized to the AUTH_REDIRECT_URI origin."""
 
-    def test_non_canonical_host_redirects_to_canonical(self) -> None:
+    def test_non_canonical_host_redirects_to_canonical(self, migrated_db: Path) -> None:
         """Host != canonical => 302 to the same path on the canonical origin."""
         with TestClient(_app(), base_url=f"https://{ALT_HOST}") as client:
             response = client.get("/api/conversation", follow_redirects=False)
@@ -56,7 +57,7 @@ class TestRedirect:
         assert response.status_code == 302
         assert response.headers["location"] == f"{CANONICAL_ORIGIN}/api/conversation"
 
-    def test_redirect_preserves_query_string(self) -> None:
+    def test_redirect_preserves_query_string(self, migrated_db: Path) -> None:
         """The query string survives the redirect."""
         with TestClient(_app(), base_url=f"https://{ALT_HOST}") as client:
             response = client.get("/api/week?week=2026-W37&x=1", follow_redirects=False)
@@ -64,7 +65,7 @@ class TestRedirect:
         assert response.status_code == 302
         assert response.headers["location"] == f"{CANONICAL_ORIGIN}/api/week?week=2026-W37&x=1"
 
-    def test_redirect_runs_before_auth(self) -> None:
+    def test_redirect_runs_before_auth(self, migrated_db: Path) -> None:
         """A protected path redirects (302) instead of answering 401 first."""
         with TestClient(_app(), base_url=f"https://{ALT_HOST}") as client:
             response = client.get("/api/conversation", follow_redirects=False)
@@ -76,7 +77,7 @@ class TestRedirect:
 class TestPassThrough:
     """Canonical entries and fail-safe configurations never redirect."""
 
-    def test_canonical_host_passes_through(self) -> None:
+    def test_canonical_host_passes_through(self, migrated_db: Path) -> None:
         """Host == canonical => untouched (reaches auth: 401, no redirect)."""
         with TestClient(_app(), base_url=CANONICAL_ORIGIN) as client:
             response = client.get("/api/nonexistent", follow_redirects=False)
@@ -84,7 +85,7 @@ class TestPassThrough:
         assert response.status_code == 401
         assert "location" not in response.headers
 
-    def test_unset_redirect_uri_is_fail_safe(self) -> None:
+    def test_unset_redirect_uri_is_fail_safe(self, migrated_db: Path) -> None:
         """No AUTH_REDIRECT_URI => no canonical origin => no redirect."""
         with TestClient(_app(AUTH_REDIRECT_URI=""), base_url=f"https://{ALT_HOST}") as client:
             response = client.get("/api/nonexistent", follow_redirects=False)
@@ -92,7 +93,7 @@ class TestPassThrough:
         assert response.status_code == 401
         assert "location" not in response.headers
 
-    def test_invalid_redirect_uri_is_fail_safe(self) -> None:
+    def test_invalid_redirect_uri_is_fail_safe(self, migrated_db: Path) -> None:
         """A relative/invalid AUTH_REDIRECT_URI derives no origin => no redirect."""
         with TestClient(
             _app(AUTH_REDIRECT_URI="/auth/callback"), base_url=f"https://{ALT_HOST}"
@@ -102,7 +103,7 @@ class TestPassThrough:
         assert response.status_code == 401
         assert "location" not in response.headers
 
-    def test_auth_disabled_never_redirects(self) -> None:
+    def test_auth_disabled_never_redirects(self, migrated_db: Path) -> None:
         """AUTH_ENABLED=false (dev/qa lanes) => no redirect even with a URI set."""
         app = create_app(
             Settings(
@@ -122,14 +123,14 @@ class TestProbeExemption:
     """The exact health-probe paths stay reachable regardless of Host (#316)."""
 
     @pytest.mark.parametrize("path", ["/health", "/healthz"])
-    def test_probe_paths_exempt_on_non_canonical_host(self, path: str) -> None:
+    def test_probe_paths_exempt_on_non_canonical_host(self, path: str, migrated_db: Path) -> None:
         """A trusted but non-canonical Host reaches /health{,z} without a redirect."""
         with TestClient(_app(), base_url=f"https://{ALT_HOST}") as client:
             response = client.get(path)
 
         assert response.status_code == 200
 
-    def test_platform_probe_host_reaches_healthz(self) -> None:
+    def test_platform_probe_host_reaches_healthz(self, migrated_db: Path) -> None:
         """The Cloud Run startup probe Host is neither host-checked nor redirected."""
         with TestClient(_app(), base_url="http://169.254.169.126") as client:
             response = client.get("/healthz")
@@ -150,7 +151,7 @@ class TestWiringOrder:
         )
         assert names.index("CanonicalHostMiddleware") < names.index("AuthMiddleware")
 
-    def test_untrusted_host_is_still_rejected(self) -> None:
+    def test_untrusted_host_is_still_rejected(self, migrated_db: Path) -> None:
         """A Host outside TRUSTED_HOSTS gets 400, never a redirect (no open proxy)."""
         with TestClient(_app(), base_url="https://evil.example") as client:
             response = client.get("/", follow_redirects=False)
@@ -162,7 +163,7 @@ class TestWiringOrder:
 class TestCanonicalLoginFlow:
     """Cross-host entry normalizes before the host-scoped state cookie is set."""
 
-    def test_cross_host_entry_redirects_without_setting_state(self) -> None:
+    def test_cross_host_entry_redirects_without_setting_state(self, migrated_db: Path) -> None:
         """Login started on the non-canonical host only redirects — no state cookie."""
         with TestClient(_app(), base_url=f"https://{ALT_HOST}") as client:
             response = client.get("/auth/login", follow_redirects=False)
@@ -175,7 +176,9 @@ class TestCanonicalLoginFlow:
         )
 
     @respx.mock
-    def test_login_callback_round_trip_on_canonical_host(self, google_test_keys: Any) -> None:
+    def test_login_callback_round_trip_on_canonical_host(
+        self, google_test_keys: Any, migrated_db: Path
+    ) -> None:
         """Login -> callback with the state cookie succeeds on the canonical host."""
         with TestClient(_app(), base_url=CANONICAL_ORIGIN) as client:
             state = _login_state(client)

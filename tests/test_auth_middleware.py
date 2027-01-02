@@ -5,6 +5,8 @@ page, static assets, healthchecks, auth routes). ``/api/*`` therefore returns
 401 without a valid session (AC3) and 403 for non-whitelisted identities (AC2).
 """
 
+from pathlib import Path
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -160,7 +162,7 @@ class TestPathNormalization:
 class TestAuthDisabled:
     """Local-dev ergonomics: auth is opt-in and default-off."""
 
-    def test_api_open_when_disabled(self) -> None:
+    def test_api_open_when_disabled(self, migrated_db: Path) -> None:
         """Without AUTH_ENABLED, requests are not intercepted (404, not 401)."""
         with TestClient(create_app()) as client:
             response = client.get("/api/nonexistent")

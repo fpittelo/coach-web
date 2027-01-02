@@ -218,7 +218,7 @@ def auth_settings(monkeypatch: pytest.MonkeyPatch) -> Settings:
 
 
 @pytest.fixture
-def auth_client(auth_settings: Settings) -> Iterator[TestClient]:
+def auth_client(auth_settings: Settings, migrated_db: Path) -> Iterator[TestClient]:
     """Test client against an auth-enabled app (https base for Secure cookies)."""
     with TestClient(create_app(auth_settings), base_url="https://testserver") as client:
         yield client

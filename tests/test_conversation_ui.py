@@ -23,6 +23,7 @@ assertions, and the markup is asserted on the shipped file.
 """
 
 import re
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
@@ -97,7 +98,7 @@ class TestRestoreOptIn:
         assert RESTORE_OFF in html
         assert RESTORE_ON not in html
 
-    def test_auth_disabled_lane_never_opts_in(self) -> None:
+    def test_auth_disabled_lane_never_opts_in(self, migrated_db: Path) -> None:
         """AUTH_ENABLED=false (dev/qa) serves the file unchanged — no call."""
         with TestClient(create_app()) as client:
             response = client.get("/")

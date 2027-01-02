@@ -303,7 +303,17 @@ class TestPutAgentSettingsEndpoint:
     def test_put_persistence_failure_answers_503(self, monkeypatch: Any) -> None:
         """An unreadable store answers the static 503 detail (never a 500)."""
         monkeypatch.setenv("COACH_DB_PATH", "/proc/definitely-not-writable/coach.db")
-        with TestClient(create_app()) as client:
+
+        class _NoOpRetentionCoordinator:
+            async def start(self) -> None:
+                return None
+
+            async def stop(self) -> None:
+                return None
+
+        app = create_app()
+        app.state.retention_coordinator = _NoOpRetentionCoordinator()
+        with TestClient(app) as client:
             response = client.put("/api/admin/agent-settings", json=_payload())
 
         assert response.status_code == 503
@@ -384,7 +394,17 @@ class TestDeleteAgentSettingsEndpoint:
     def test_delete_persistence_failure_answers_503(self, monkeypatch: Any) -> None:
         """An unreadable store answers the static 503 detail (never a 500)."""
         monkeypatch.setenv("COACH_DB_PATH", "/proc/definitely-not-writable/coach.db")
-        with TestClient(create_app()) as client:
+
+        class _NoOpRetentionCoordinator:
+            async def start(self) -> None:
+                return None
+
+            async def stop(self) -> None:
+                return None
+
+        app = create_app()
+        app.state.retention_coordinator = _NoOpRetentionCoordinator()
+        with TestClient(app) as client:
             response = client.delete("/api/admin/agent-settings")
 
         assert response.status_code == 503

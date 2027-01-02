@@ -5,6 +5,7 @@ with a test RSA keypair. Covers AC1 (login flow) and the 403 whitelist
 rejection at callback time (AC2).
 """
 
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -119,7 +120,9 @@ class TestLoginRedirect:
 
         assert response.cookies["cw_oidc_state"] == state_param
 
-    def test_login_uses_explicit_redirect_uri(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_login_uses_explicit_redirect_uri(
+        self, monkeypatch: pytest.MonkeyPatch, migrated_db: Path
+    ) -> None:
         """AUTH_REDIRECT_URI overrides the request-derived redirect URI.
 
         The client enters on the canonical host (#406): the canonical-host
@@ -402,7 +405,7 @@ class TestCookieSecureFlag:
 
         assert "Secure" in _cookie_header(response, "cw_oidc_state")
 
-    def test_state_cookie_not_secure_when_disabled(self) -> None:
+    def test_state_cookie_not_secure_when_disabled(self, migrated_db: Path) -> None:
         """AUTH_COOKIE_SECURE=false drops Secure from the OIDC-state cookie."""
         with TestClient(_auth_app(False), base_url="https://testserver") as client:
             response = client.get("/auth/login", follow_redirects=False)
@@ -410,7 +413,9 @@ class TestCookieSecureFlag:
         assert "Secure" not in _cookie_header(response, "cw_oidc_state")
 
     @respx.mock
-    def test_session_cookie_secure_by_default(self, google_test_keys: Any) -> None:
+    def test_session_cookie_secure_by_default(
+        self, google_test_keys: Any, migrated_db: Path
+    ) -> None:
         """The session cookie carries Secure by default."""
         with TestClient(_auth_app(True), base_url="https://testserver") as client:
             state = _login_state(client)
@@ -423,7 +428,9 @@ class TestCookieSecureFlag:
         assert "Secure" in _cookie_header(response, "cw_session")
 
     @respx.mock
-    def test_session_cookie_not_secure_when_disabled(self, google_test_keys: Any) -> None:
+    def test_session_cookie_not_secure_when_disabled(
+        self, google_test_keys: Any, migrated_db: Path
+    ) -> None:
         """AUTH_COOKIE_SECURE=false drops Secure from the session cookie."""
         with TestClient(_auth_app(False), base_url="https://testserver") as client:
             state = _login_state(client)

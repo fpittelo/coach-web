@@ -61,6 +61,24 @@ _BACKUP_SUFFIX = ".backup"
 PURGE_INTERVAL_SECONDS = 24 * 60 * 60
 """In-app conversation retention sweep interval (#548): awaited at startup, then daily."""
 
+STARTUP_DURABILITY_ERROR_MESSAGE = "Service startup aborted: durable retention startup failed"
+"""Pinned static message for :class:`StartupDurabilityError` (#571 AC2)."""
+
+
+class StartupDurabilityError(RuntimeError):
+    """Fixed, sanitized initial-startup failure (#571 AC2).
+
+    Raised when snapshot-coordinator startup, the initial retention sweep, or
+    a publication required by that sweep fails. The message is the pinned
+    static :data:`STARTUP_DURABILITY_ERROR_MESSAGE`; the error carries no raw
+    exception text, SQL, path, user data, key, or ciphertext, and is raised
+    outside the originating ``except`` block so ``__cause__`` and
+    ``__context__`` stay ``None``.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(STARTUP_DURABILITY_ERROR_MESSAGE)
+
 
 def _backup_key() -> bytes:
     """Resolve the backup key via the shared key resolver (#301 SEC-296-04).
@@ -244,14 +262,16 @@ def purge_conversations(
 class ConversationRetentionCoordinator:
     """In-app daily conversation retention sweep (MADR-0025 C6, #548).
 
-    Started by the app lifespan: awaits the initial
-    :func:`sweep_expired_conversations` attempt before creating the periodic
-    task, so readiness waits for that attempt, then runs every
-    :data:`PURGE_INTERVAL_SECONDS` (24 h). Initial and periodic failures are
-    logged as the exception class name only (#371 redaction contract) and
-    remain nonfatal; fail-closed startup semantics are pending #571. The next
-    interval still runs. ``stop()`` cancels and awaits the task cleanly on
-    shutdown.
+    Started by the app lifespan: the initial
+    :func:`sweep_expired_conversations` attempt is awaited **strictly** before
+    readiness and before the periodic task is created (#571 AC1/AC2). Any
+    initial sweep/republish failure is logged as the exception class name only
+    and aborts startup with the fixed sanitized :class:`StartupDurabilityError`
+    — no periodic task is created and no dirty/background retry is registered.
+    After a successful initial attempt the task runs every
+    :data:`PURGE_INTERVAL_SECONDS` (24 h); periodic failures stay
+    class-name-only and nonfatal so the next interval still runs. ``stop()``
+    cancels and awaits the task cleanly on shutdown.
     """
 
     def __init__(
@@ -274,10 +294,12 @@ class ConversationRetentionCoordinator:
         return self._task is not None and not self._task.done()
 
     async def start(self) -> None:
-        """Await the initial sweep attempt, then start the periodic loop once."""
-        if self._task is None or self._task.done():
-            await self._run_sweep()
-            self._task = asyncio.get_running_loop().create_task(self._loop())
+        """Run the strict initial sweep, then start the periodic loop once."""
+        if self._task is not None and not self._task.done():
+            return
+        counts = await self._run_initial_sweep()
+        self._log_sweep_counts(counts)
+        self._task = asyncio.get_running_loop().create_task(self._loop())
 
     async def stop(self) -> None:
         """Cancel the background task and await its termination."""
@@ -293,26 +315,45 @@ class ConversationRetentionCoordinator:
             await asyncio.sleep(self._interval_seconds)
             await self._run_sweep()
 
-    async def _run_sweep(self) -> None:
+    async def _sweep_once(self) -> PurgeCounts:
+        """Run one retention sweep (including any required republication)."""
+        return await sweep_expired_conversations(
+            self._settings.COACH_DB_PATH,
+            settings=self._settings,
+            store=self._store,
+            publish_snapshot=(
+                self._publish_via_coordinator if self._snapshot_coordinator else None
+            ),
+        )
+
+    async def _run_initial_sweep(self) -> PurgeCounts:
+        """Run the strict initial sweep; any failure becomes the fixed error (#571)."""
         try:
-            counts = await sweep_expired_conversations(
-                self._settings.COACH_DB_PATH,
-                settings=self._settings,
-                store=self._store,
-                publish_snapshot=(
-                    self._publish_via_coordinator if self._snapshot_coordinator else None
-                ),
-            )
-        except Exception as exc:  # noqa: BLE001 - fail-safe boundary, never crash the app
-            # #371: exception CLASS NAME only — never message, SQL or content.
-            logger.warning("Conversation retention sweep failed (%s)", type(exc).__name__)
-            return
+            return await self._sweep_once()
+        except Exception as exc:  # noqa: BLE001 - strict startup boundary
+            failure_name = type(exc).__name__
+        # Raised OUTSIDE the except block so __context__ stays None (#571 AC2).
+        logger.error("event=retention_startup_failed error=%s", failure_name)
+        raise StartupDurabilityError()
+
+    def _log_sweep_counts(self, counts: PurgeCounts) -> None:
+        """Log the counts-only purge line when the sweep deleted rows."""
         if counts.messages_deleted or counts.threads_deleted:
             logger.info(
                 "Conversation retention sweep purged %d message(s) and %d thread(s)",
                 counts.messages_deleted,
                 counts.threads_deleted,
             )
+
+    async def _run_sweep(self) -> None:
+        """Periodic sweep: class-name-only failure, never fatal (#571 AC4)."""
+        try:
+            counts = await self._sweep_once()
+        except Exception as exc:  # noqa: BLE001 - fail-safe boundary, never crash the app
+            # #371: exception CLASS NAME only — never message, SQL or content.
+            logger.warning("Conversation retention sweep failed (%s)", type(exc).__name__)
+            return
+        self._log_sweep_counts(counts)
 
     async def _publish_via_coordinator(self) -> None:
         coordinator = self._snapshot_coordinator

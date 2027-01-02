@@ -18,6 +18,7 @@ Pins the retention half of the persistence slice:
 import asyncio
 import logging
 import sqlite3
+import traceback
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -33,7 +34,9 @@ from coach_web.app import create_app, lifespan
 from coach_web.config import Settings, get_settings
 from coach_web.conversation import PurgeCounts, purge_expired
 from coach_web.maintenance import (
+    STARTUP_DURABILITY_ERROR_MESSAGE,
     ConversationRetentionCoordinator,
+    StartupDurabilityError,
     main,
     sweep_expired_conversations,
 )
@@ -496,16 +499,23 @@ class TestRetentionLifespanTask:
         monkeypatch: pytest.MonkeyPatch,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """AC3: redacted class-only warning, loop survives and retries."""
+        """AC4 (#571): after a successful startup, periodic failure stays nonfatal.
+
+        The initial sweep succeeds (strict startup completes); the first
+        periodic interval fails class-only, the loop survives and the next
+        interval still runs.
+        """
         starts = 0
-        second_started = asyncio.Event()
+        third_started = asyncio.Event()
 
         async def failing_sweep(*args: object, **kwargs: object) -> PurgeCounts:
             nonlocal starts
             starts += 1
             if starts == 1:
+                return PurgeCounts(messages_deleted=0, threads_deleted=0)
+            if starts == 2:
                 raise RuntimeError(f"BOOM {CONTENT_MARKER}")
-            second_started.set()
+            third_started.set()
             return PurgeCounts(messages_deleted=0, threads_deleted=0)
 
         monkeypatch.setattr(maintenance_module, "sweep_expired_conversations", failing_sweep)
@@ -518,11 +528,11 @@ class TestRetentionLifespanTask:
 
         with caplog.at_level(logging.WARNING, logger="coach_web.maintenance"):
             await coordinator.start()
-            await asyncio.wait_for(second_started.wait(), timeout=1.0)
+            await asyncio.wait_for(third_started.wait(), timeout=1.0)
             await coordinator.stop()
 
         blob = "\n".join(record.getMessage() for record in caplog.records)
-        assert starts >= 2
+        assert starts >= 3
         assert "RuntimeError" in blob
         assert CONTENT_MARKER not in blob
         assert coordinator.running is False
@@ -575,3 +585,115 @@ class TestRetentionLifespanTask:
                     pass
             elif not startup_task.cancelled() and startup_task.exception() is None:
                 await lifespan_cm.__aexit__(None, None, None)
+
+
+class TestStrictInitialStartup:
+    """Fail-closed initial retention startup and redaction (#571 AC1–AC4)."""
+
+    SENSITIVE_MARKER = "SENSITIVE-MARKER-571-SQL-path-key-ciphertext"
+
+    async def test_initial_failure_raises_fixed_error_and_creates_no_task(
+        self,
+        migrated_db: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """AC1/AC2: an initial sweep failure is fatal, sanitized and task-free."""
+
+        async def failing_sweep(*args: object, **kwargs: object) -> PurgeCounts:
+            raise RuntimeError(f"BOOM {self.SENSITIVE_MARKER}")
+
+        monkeypatch.setattr(maintenance_module, "sweep_expired_conversations", failing_sweep)
+        settings = Settings(
+            COACH_DB_PATH=str(migrated_db),
+            COACH_SNAPSHOT_BUCKET="",
+            TRUSTED_HOSTS=["testserver"],
+        )
+        coordinator = ConversationRetentionCoordinator(settings, interval_seconds=0.01)
+
+        with caplog.at_level(logging.DEBUG):
+            with pytest.raises(StartupDurabilityError) as excinfo:
+                await coordinator.start()
+
+        error = excinfo.value
+        assert str(error) == STARTUP_DURABILITY_ERROR_MESSAGE
+        assert "RuntimeError" not in str(error)
+        assert self.SENSITIVE_MARKER not in str(error)
+        assert self.SENSITIVE_MARKER not in repr(error)
+        formatted = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        assert self.SENSITIVE_MARKER not in formatted
+        assert error.__cause__ is None
+        assert error.__context__ is None
+        assert coordinator.running is False
+        assert coordinator._task is None
+        blob = caplog.text
+        assert "RuntimeError" in blob
+        assert "retention_startup_failed" in blob
+        assert self.SENSITIVE_MARKER not in blob
+
+    def test_lifespan_initial_sweep_failure_refuses_readiness_with_fixed_error(
+        self,
+        migrated_db: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """AC1/AC2: the real lifespan aborts before readiness, no periodic task."""
+
+        async def failing_sweep(*args: object, **kwargs: object) -> PurgeCounts:
+            raise RuntimeError(f"BOOM {self.SENSITIVE_MARKER}")
+
+        monkeypatch.setattr(maintenance_module, "sweep_expired_conversations", failing_sweep)
+        settings = Settings(
+            COACH_DB_PATH=str(migrated_db),
+            COACH_SNAPSHOT_BUCKET="",
+            TRUSTED_HOSTS=["testserver"],
+        )
+        app = create_app(settings)
+
+        with caplog.at_level(logging.DEBUG):
+            with pytest.raises(StartupDurabilityError) as excinfo:
+                with TestClient(app):
+                    pass  # pragma: no cover - startup aborts before the body
+
+        error = excinfo.value
+        assert str(error) == STARTUP_DURABILITY_ERROR_MESSAGE
+        assert error.__cause__ is None
+        assert error.__context__ is None
+        assert self.SENSITIVE_MARKER not in str(error)
+        assert self.SENSITIVE_MARKER not in repr(error)
+        formatted = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        assert self.SENSITIVE_MARKER not in formatted
+        coordinator = app.state.retention_coordinator
+        assert coordinator.running is False
+        assert coordinator._task is None
+        blob = caplog.text
+        assert "RuntimeError" in blob
+        assert "retention_startup_failed" in blob
+        assert self.SENSITIVE_MARKER not in blob
+
+    def test_real_sweep_blocked_by_external_exclusive_lock_refuses_readiness(
+        self,
+        migrated_db: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """AC4: an unmodified real sweep against a real SQLite lock fails closed."""
+        settings = Settings(
+            COACH_DB_PATH=str(migrated_db),
+            COACH_SNAPSHOT_BUCKET="",
+            TRUSTED_HOSTS=["testserver"],
+        )
+        app = create_app(settings)
+        lock_conn = sqlite3.connect(migrated_db, isolation_level=None)
+        try:
+            lock_conn.execute("PRAGMA journal_mode=DELETE")
+            lock_conn.execute("BEGIN EXCLUSIVE")
+            with caplog.at_level(logging.DEBUG):
+                with pytest.raises(StartupDurabilityError):
+                    with TestClient(app):
+                        pass  # pragma: no cover - startup aborts before the body
+        finally:
+            lock_conn.execute("ROLLBACK")
+            lock_conn.close()
+
+        assert app.state.retention_coordinator.running is False
+        assert "OperationalError" in caplog.text

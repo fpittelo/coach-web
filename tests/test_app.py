@@ -1,10 +1,13 @@
 """Tests for the Coach Web FastAPI application factory, healthcheck and static serving."""
 
+import logging
 import re
 import sqlite3
+import traceback
 from collections.abc import AsyncIterator, Sequence
 from datetime import date
 from importlib.metadata import PackageNotFoundError, version
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -20,11 +23,15 @@ from coach_web.agent import (
     apply_temporal_anchor,
 )
 from coach_web.agent_settings import save_agent_settings
-from coach_web.app import CSP_POLICY, STATIC_DIR, create_app, resolve_version
+from coach_web.app import CSP_POLICY, STATIC_DIR, create_app, lifespan, resolve_version
 from coach_web.auth.middleware import SESSION_COOKIE
 from coach_web.auth.tokens import create_session_token
 from coach_web.config import MCPAuthConfigError, Settings
 from coach_web.debrief import DEFAULT_ATHLETE_ID
+from coach_web.maintenance import (
+    STARTUP_DURABILITY_ERROR_MESSAGE,
+    StartupDurabilityError,
+)
 from coach_web.objectives import ObjectiveProfile, save_objective_profile
 
 # The exact minimal policy decided in the STRIDE #87 sign-off (conditions
@@ -124,7 +131,7 @@ class TestCreateApp:
         assert index.is_file()
         assert "Coach Web" in index.read_text(encoding="utf-8")
 
-    def test_cors_middleware_allows_configured_origin(self) -> None:
+    def test_cors_middleware_allows_configured_origin(self, migrated_db: Path) -> None:
         """CORS middleware echoes the configured origin."""
         with TestClient(create_app()) as client:
             response = client.get("/health", headers={"Origin": "http://localhost:8000"})
@@ -149,7 +156,9 @@ class TestResolveVersion:
 
         assert resolve_version() == "0.9.4"
 
-    def test_env_override_reaches_the_health_payload(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_env_override_reaches_the_health_payload(
+        self, monkeypatch: pytest.MonkeyPatch, migrated_db: Path
+    ) -> None:
         """The override flows through create_app into /healthz (the bug surface)."""
         monkeypatch.setenv("COACH_WEB_VERSION", "0.9.4")
 
@@ -187,7 +196,7 @@ class TestResolveVersion:
 class TestHealthEndpoint:
     """Healthcheck contract."""
 
-    def test_health_returns_healthy_payload(self) -> None:
+    def test_health_returns_healthy_payload(self, migrated_db: Path) -> None:
         """GET /health returns the canonical status payload."""
         with TestClient(create_app()) as client:
             response = client.get("/health")
@@ -199,7 +208,7 @@ class TestHealthEndpoint:
         assert payload["version"]
         assert payload["uptime_seconds"] >= 0
 
-    def test_healthz_alias_matches_health(self) -> None:
+    def test_healthz_alias_matches_health(self, migrated_db: Path) -> None:
         """GET /healthz is an alias of GET /health."""
         with TestClient(create_app()) as client:
             health = client.get("/health")
@@ -216,7 +225,7 @@ class TestHealthEndpoint:
 class TestStaticServing:
     """Static asset serving."""
 
-    def test_root_serves_index_html(self) -> None:
+    def test_root_serves_index_html(self, migrated_db: Path) -> None:
         """GET / serves the single-page interface."""
         with TestClient(create_app()) as client:
             response = client.get("/")
@@ -225,7 +234,7 @@ class TestStaticServing:
         assert "text/html" in response.headers["content-type"]
         assert "Coach Web" in response.text
 
-    def test_static_mount_serves_index_html(self) -> None:
+    def test_static_mount_serves_index_html(self, migrated_db: Path) -> None:
         """GET /static/index.html serves the same placeholder."""
         with TestClient(create_app()) as client:
             response = client.get("/static/index.html")
@@ -340,7 +349,7 @@ class TestLandingPage:
         assert 'data-conversation-restore="true"' in html
         assert 'href="/static/landing.css"' not in html
 
-    def test_auth_disabled_root_is_unchanged(self) -> None:
+    def test_auth_disabled_root_is_unchanged(self, migrated_db: Path) -> None:
         """AC3: AUTH_ENABLED=false lanes (dev/qa) render exactly as today."""
         with TestClient(create_app()) as client:
             response = client.get("/")
@@ -883,7 +892,7 @@ class TestAvatarSignOutMenu:
 class TestLifespan:
     """Lifespan startup/shutdown handling."""
 
-    def test_lifespan_populates_application_state(self) -> None:
+    def test_lifespan_populates_application_state(self, migrated_db: Path) -> None:
         """Startup exposes resolved settings and a monotonic start timestamp."""
         app = create_app()
 
@@ -892,7 +901,7 @@ class TestLifespan:
             assert app.state.settings.service_name == "coach-web"
             assert app.state.started_at > 0
 
-    def test_lifespan_shutdown_is_clean(self) -> None:
+    def test_lifespan_shutdown_is_clean(self, migrated_db: Path) -> None:
         """The context manager exits without raising."""
         app = create_app()
 
@@ -929,7 +938,7 @@ class TestTrustedHostMiddleware:
 
         assert Settings().TRUSTED_HOSTS == ["localhost", "127.0.0.1"]
 
-    def test_evil_host_is_rejected(self) -> None:
+    def test_evil_host_is_rejected(self, migrated_db: Path) -> None:
         """A non-allowlisted Host is rejected with 400 (#316: / stays fail-closed)."""
         app = create_app(Settings(TRUSTED_HOSTS=["localhost", "127.0.0.1"]))
 
@@ -938,7 +947,7 @@ class TestTrustedHostMiddleware:
 
         assert response.status_code == 400
 
-    def test_localhost_host_is_allowed(self) -> None:
+    def test_localhost_host_is_allowed(self, migrated_db: Path) -> None:
         """A request with Host: localhost passes the allowlist."""
         app = create_app(Settings(TRUSTED_HOSTS=["localhost", "127.0.0.1"]))
 
@@ -947,7 +956,7 @@ class TestTrustedHostMiddleware:
 
         assert response.status_code == 200
 
-    def test_loopback_ip_host_is_allowed(self) -> None:
+    def test_loopback_ip_host_is_allowed(self, migrated_db: Path) -> None:
         """A request with Host: 127.0.0.1 passes the allowlist."""
         app = create_app(Settings(TRUSTED_HOSTS=["localhost", "127.0.0.1"]))
 
@@ -956,7 +965,7 @@ class TestTrustedHostMiddleware:
 
         assert response.status_code == 200
 
-    def test_allowed_hosts_are_configurable(self) -> None:
+    def test_allowed_hosts_are_configurable(self, migrated_db: Path) -> None:
         """A custom TRUSTED_HOSTS entry is honored (testability)."""
         app = create_app(Settings(TRUSTED_HOSTS=["coach.example.ch"]))
 
@@ -972,7 +981,7 @@ class TestTrustedHostMiddleware:
     # fail-closed (MADR-0008 scoped delta).
     # ------------------------------------------------------------------
 
-    def test_cloud_run_probe_host_reaches_healthz(self) -> None:
+    def test_cloud_run_probe_host_reaches_healthz(self, migrated_db: Path) -> None:
         """A probe Host outside the allowlist still gets the /healthz response."""
         app = create_app(Settings(TRUSTED_HOSTS=["*.run.app"]))
 
@@ -982,7 +991,7 @@ class TestTrustedHostMiddleware:
         assert response.status_code == 200
         assert response.json()["service"] == "coach-web"
 
-    def test_cloud_run_probe_host_reaches_health(self) -> None:
+    def test_cloud_run_probe_host_reaches_health(self, migrated_db: Path) -> None:
         """A probe Host outside the allowlist still gets the /health response."""
         app = create_app(Settings(TRUSTED_HOSTS=["*.run.app"]))
 
@@ -992,7 +1001,7 @@ class TestTrustedHostMiddleware:
         assert response.status_code == 200
         assert response.json()["service"] == "coach-web"
 
-    def test_cloud_run_probe_missing_host_reaches_healthz(self) -> None:
+    def test_cloud_run_probe_missing_host_reaches_healthz(self, migrated_db: Path) -> None:
         """A request with an empty Host header still reaches /healthz."""
         app = create_app(Settings(TRUSTED_HOSTS=["*.run.app"]))
 
@@ -1001,7 +1010,7 @@ class TestTrustedHostMiddleware:
 
         assert response.status_code == 200
 
-    def test_index_still_fails_closed_on_probe_host(self) -> None:
+    def test_index_still_fails_closed_on_probe_host(self, migrated_db: Path) -> None:
         """Fail-closed: GET / with a probe Host is still rejected with 400."""
         app = create_app(Settings(TRUSTED_HOSTS=["*.run.app"]))
 
@@ -1011,7 +1020,7 @@ class TestTrustedHostMiddleware:
         assert response.status_code == 400
         assert response.text == "Invalid host header"
 
-    def test_api_still_fails_closed_on_probe_host(self) -> None:
+    def test_api_still_fails_closed_on_probe_host(self, migrated_db: Path) -> None:
         """Fail-closed: /api/* with a probe Host is still rejected with 400."""
         app = create_app(Settings(TRUSTED_HOSTS=["*.run.app"]))
 
@@ -1031,7 +1040,9 @@ class TestTrustedHostMiddleware:
             "/healthz/..%2fapi/x",
         ],
     )
-    def test_traversal_variants_fail_closed_on_probe_host(self, traversal_path: str) -> None:
+    def test_traversal_variants_fail_closed_on_probe_host(
+        self, traversal_path: str, migrated_db: Path
+    ) -> None:
         """Fail-closed: traversal variants of the exempt paths stay 400 (#316)."""
         app = create_app(Settings(TRUSTED_HOSTS=["*.run.app"]))
 
@@ -1041,7 +1052,7 @@ class TestTrustedHostMiddleware:
         assert response.status_code == 400
         assert response.text == "Invalid host header"
 
-    def test_run_app_host_behavior_unchanged(self) -> None:
+    def test_run_app_host_behavior_unchanged(self, migrated_db: Path) -> None:
         """A genuine *.run.app Host passes on / and /healthz alike (#316)."""
         app = create_app(Settings(TRUSTED_HOSTS=["*.run.app"]))
 
@@ -1068,7 +1079,7 @@ class TestCspMiddleware:
         """The shipped constant equals the policy decided in #87 verbatim."""
         assert CSP_POLICY == EXPECTED_CSP_POLICY
 
-    def test_index_response_carries_the_exact_policy(self) -> None:
+    def test_index_response_carries_the_exact_policy(self, migrated_db: Path) -> None:
         """GET / is stamped with the exact CSP directive string."""
         with TestClient(create_app()) as client:
             response = client.get("/")
@@ -1076,21 +1087,21 @@ class TestCspMiddleware:
         assert response.status_code == 200
         assert response.headers["content-security-policy"] == EXPECTED_CSP_POLICY
 
-    def test_health_response_carries_the_exact_policy(self) -> None:
+    def test_health_response_carries_the_exact_policy(self, migrated_db: Path) -> None:
         """GET /health is stamped with the exact CSP directive string."""
         with TestClient(create_app()) as client:
             response = client.get("/health")
 
         assert response.headers["content-security-policy"] == EXPECTED_CSP_POLICY
 
-    def test_static_assets_carry_the_exact_policy(self) -> None:
+    def test_static_assets_carry_the_exact_policy(self, migrated_db: Path) -> None:
         """Static assets are stamped too (single-origin delivery)."""
         with TestClient(create_app()) as client:
             for path in ("/static/styles.css", "/static/app.js"):
                 response = client.get(path)
                 assert response.headers["content-security-policy"] == EXPECTED_CSP_POLICY, path
 
-    def test_middleware_generated_error_responses_carry_the_policy(self) -> None:
+    def test_middleware_generated_error_responses_carry_the_policy(self, migrated_db: Path) -> None:
         """Even the TrustedHost 400 rejection path is stamped (outermost)."""
         app = create_app(Settings(TRUSTED_HOSTS=["localhost", "127.0.0.1"]))
 
@@ -1100,7 +1111,7 @@ class TestCspMiddleware:
         assert response.status_code == 400
         assert response.headers["content-security-policy"] == EXPECTED_CSP_POLICY
 
-    def test_unhandled_exception_500_carries_the_exact_policy(self) -> None:
+    def test_unhandled_exception_500_carries_the_exact_policy(self, migrated_db: Path) -> None:
         """Even the ServerErrorMiddleware-rendered 500 carries the header (#148 AC1).
 
         Starlette builds ``ServerErrorMiddleware`` as the true outermost layer
@@ -1122,7 +1133,9 @@ class TestCspMiddleware:
         assert response.status_code == 500
         assert response.headers["content-security-policy"] == EXPECTED_CSP_POLICY
 
-    def test_sse_stream_response_carries_the_exact_policy(self, settings: Settings) -> None:
+    def test_sse_stream_response_carries_the_exact_policy(
+        self, settings: Settings, migrated_db: Path
+    ) -> None:
         """AC2 (#148): the SSE streaming response carries the exact #87 policy.
 
         Regression pin for the #127 review advisory: the header must survive
@@ -1342,3 +1355,259 @@ class TestAgentSettingsPromptAssembly:
         expected = apply_temporal_anchor(DEFAULT_SYSTEM_PROMPT, _FrozenDate(2026, 10, 25))
         assert agent.system_prompt == expected
         assert "OWNER ORIENTATION" not in agent.system_prompt
+
+
+# ---------------------------------------------------------------------------
+# Strict lifespan startup & cleanup boundary (#571 AC1–AC4)
+# ---------------------------------------------------------------------------
+
+
+class _StubStopResource:
+    """Test stub recording a cleanup attempt, optionally raising a marker error."""
+
+    def __init__(
+        self,
+        name: str,
+        calls: list[str],
+        *,
+        start_failure: BaseException | None = None,
+        stop_failure: BaseException | None = None,
+    ) -> None:
+        self._name = name
+        self._calls = calls
+        self._start_failure = start_failure
+        self._stop_failure = stop_failure
+
+    async def start(self) -> None:
+        self._calls.append(f"{self._name}.start")
+        if self._start_failure is not None:
+            raise self._start_failure
+
+    async def stop(self) -> None:
+        self._calls.append(f"{self._name}.stop")
+        if self._stop_failure is not None:
+            raise self._stop_failure
+
+
+class _StubEngine:
+    """Test stub recording engine.dispose attempts."""
+
+    def __init__(self, calls: list[str], *, failure: BaseException | None = None) -> None:
+        self._calls = calls
+        self._failure = failure
+
+    async def dispose(self) -> None:
+        self._calls.append("engine.dispose")
+        if self._failure is not None:
+            raise self._failure
+
+
+class TestLifespanStartupAndCleanup:
+    """Fail-closed initial startup, fixed redaction and cleanup boundary (#571)."""
+
+    async def test_coordinator_start_failure_aborts_fixed_error_and_redacts_marker(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """AC2: snapshot startup failure is sanitized log/error-wise and cleaned."""
+        marker = "SENSITIVE-SNAPSHOT-MARKER-571"
+        calls: list[str] = []
+        app = create_app()
+        app.state.snapshot_coordinator = _StubStopResource(
+            "snapshot", calls, start_failure=RuntimeError(f"BOOM {marker}")
+        )
+        app.state.retention_coordinator = _StubStopResource("retention", calls)
+        app.state.db_engine = _StubEngine(calls)
+
+        with caplog.at_level(logging.ERROR, logger="coach_web"):
+            with pytest.raises(StartupDurabilityError) as excinfo:
+                async with lifespan(app):
+                    pass  # pragma: no cover - startup aborts before yield
+
+        error = excinfo.value
+        assert str(error) == STARTUP_DURABILITY_ERROR_MESSAGE
+        assert error.__cause__ is None
+        assert error.__context__ is None
+        assert marker not in str(error)
+        assert marker not in repr(error)
+        formatted = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        assert marker not in formatted
+        assert calls == ["snapshot.start", "retention.stop", "snapshot.stop", "engine.dispose"]
+        blob = caplog.text
+        assert "RuntimeError" in blob
+        assert "startup_failed" in blob
+        assert marker not in blob
+
+    async def test_retention_start_failure_aborts_fixed_error_and_cleans_everything(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """AC3: a retention startup failure still runs every cleanup step."""
+        calls: list[str] = []
+        app = create_app()
+        app.state.snapshot_coordinator = _StubStopResource("snapshot", calls)
+        app.state.retention_coordinator = _StubStopResource(
+            "retention", calls, start_failure=StartupDurabilityError()
+        )
+        app.state.db_engine = _StubEngine(calls)
+
+        with caplog.at_level(logging.ERROR, logger="coach_web"):
+            with pytest.raises(StartupDurabilityError) as excinfo:
+                async with lifespan(app):
+                    pass  # pragma: no cover - startup aborts before yield
+
+        assert str(excinfo.value) == STARTUP_DURABILITY_ERROR_MESSAGE
+        assert excinfo.value.__cause__ is None
+        assert excinfo.value.__context__ is None
+        assert calls == [
+            "snapshot.start",
+            "retention.start",
+            "retention.stop",
+            "snapshot.stop",
+            "engine.dispose",
+        ]
+
+    async def test_retention_start_failure_unexpected_error_logs_class_only(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """AC2: an unexpected retention-start exception is class-only logged."""
+        marker = "SENSITIVE-RETENTION-START-MARKER"
+        calls: list[str] = []
+        app = create_app()
+        app.state.snapshot_coordinator = _StubStopResource("snapshot", calls)
+        app.state.retention_coordinator = _StubStopResource(
+            "retention", calls, start_failure=RuntimeError(f"BOOM {marker}")
+        )
+        app.state.db_engine = _StubEngine(calls)
+
+        with caplog.at_level(logging.ERROR, logger="coach_web"):
+            with pytest.raises(StartupDurabilityError):
+                async with lifespan(app):
+                    pass  # pragma: no cover - startup aborts before yield
+
+        blob = caplog.text
+        assert "RuntimeError" in blob
+        assert "startup_failed" in blob
+        assert marker not in blob
+
+    async def test_yield_failure_cleans_everything_and_preserves_primary_error(self) -> None:
+        """AC3: a body/yield error never displaces the cleanup boundary."""
+        marker = "BODY-FAILURE-MARKER"
+        calls: list[str] = []
+        app = create_app()
+        app.state.snapshot_coordinator = _StubStopResource("snapshot", calls)
+        app.state.retention_coordinator = _StubStopResource("retention", calls)
+        app.state.db_engine = _StubEngine(calls)
+
+        with pytest.raises(RuntimeError, match=marker):
+            async with lifespan(app):
+                raise RuntimeError(marker)
+
+        assert calls == [
+            "snapshot.start",
+            "retention.start",
+            "retention.stop",
+            "snapshot.stop",
+            "engine.dispose",
+        ]
+
+    @pytest.mark.parametrize("failing", ["retention", "snapshot", "engine"])
+    async def test_single_cleanup_failure_attempts_all_and_surfaces_afterwards(
+        self, failing: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """AC3: every cleanup step runs; with no primary error the first surfaces."""
+        marker = "CLEANUP-MARKER-571"
+        calls: list[str] = []
+        failure = RuntimeError(marker)
+        app = create_app()
+        app.state.snapshot_coordinator = _StubStopResource(
+            "snapshot", calls, stop_failure=failure if failing == "snapshot" else None
+        )
+        app.state.retention_coordinator = _StubStopResource(
+            "retention", calls, stop_failure=failure if failing == "retention" else None
+        )
+        app.state.db_engine = _StubEngine(calls, failure=failure if failing == "engine" else None)
+
+        with caplog.at_level(logging.ERROR, logger="coach_web"):
+            with pytest.raises(RuntimeError) as excinfo:
+                async with lifespan(app):
+                    pass
+
+        assert excinfo.value is failure
+        assert calls == [
+            "snapshot.start",
+            "retention.start",
+            "retention.stop",
+            "snapshot.stop",
+            "engine.dispose",
+        ]
+        blob = caplog.text
+        assert "cleanup_failed" in blob
+        assert "RuntimeError" in blob
+        assert marker not in blob
+
+    async def test_simultaneous_cleanup_failures_attempt_all_and_surface_first(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """AC3: multiple cleanup failures still attempt every resource."""
+        marker = "CLEANUP-MARKER-571"
+        calls: list[str] = []
+        first = RuntimeError(f"first {marker}")
+        second = RuntimeError(f"second {marker}")
+        third = RuntimeError(f"third {marker}")
+        app = create_app()
+        app.state.snapshot_coordinator = _StubStopResource("snapshot", calls, stop_failure=second)
+        app.state.retention_coordinator = _StubStopResource("retention", calls, stop_failure=first)
+        app.state.db_engine = _StubEngine(calls, failure=third)
+
+        with caplog.at_level(logging.ERROR, logger="coach_web"):
+            with pytest.raises(RuntimeError) as excinfo:
+                async with lifespan(app):
+                    pass
+
+        assert excinfo.value is first
+        assert calls == [
+            "snapshot.start",
+            "retention.start",
+            "retention.stop",
+            "snapshot.stop",
+            "engine.dispose",
+        ]
+        blob = caplog.text
+        assert blob.count("cleanup_failed") == 3
+        assert marker not in blob
+
+    async def test_primary_startup_error_wins_over_cleanup_failures(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """AC3: cleanup failures never replace a primary startup error."""
+        marker = "PRIMARY-STARTUP-MARKER-571"
+        cleanup_marker = "CLEANUP-MARKER-571"
+        calls: list[str] = []
+        app = create_app()
+        app.state.snapshot_coordinator = _StubStopResource(
+            "snapshot", calls, start_failure=RuntimeError(f"BOOM {marker}")
+        )
+        app.state.retention_coordinator = _StubStopResource(
+            "retention", calls, stop_failure=RuntimeError(cleanup_marker)
+        )
+        app.state.db_engine = _StubEngine(calls, failure=RuntimeError(cleanup_marker))
+
+        with caplog.at_level(logging.ERROR, logger="coach_web"):
+            with pytest.raises(StartupDurabilityError) as excinfo:
+                async with lifespan(app):
+                    pass  # pragma: no cover - startup aborts before yield
+
+        error = excinfo.value
+        assert str(error) == STARTUP_DURABILITY_ERROR_MESSAGE
+        assert error.__cause__ is None
+        assert error.__context__ is None
+        assert marker not in str(error)
+        assert marker not in repr(error)
+        assert cleanup_marker not in repr(error)
+        formatted = "".join(traceback.format_exception(type(error), error, error.__traceback__))
+        assert marker not in formatted
+        assert cleanup_marker not in formatted
+        assert calls == ["snapshot.start", "retention.stop", "snapshot.stop", "engine.dispose"]
+        blob = caplog.text
+        assert marker not in blob
+        assert cleanup_marker not in blob
+        assert "RuntimeError" in blob
