@@ -77,7 +77,7 @@ graph LR
 
 ### Accepted Browser Dictation Boundary ([MADR-0047](adr/0047-browser-voice-dictation.md))
 
-**Status:** accepted decision, not implemented; #563 remains blocked until #562 is merged and closed, then separately promoted with its implementation and evidence gates.
+**Status:** implemented in #563 (PR #574); AC9 merge/closeout residuals are recorded on #563. Production-release residual acceptance is a separate gate, not an implementation-status marker.
 
 - **Data flow:** browser microphone → browser/OS recognition (on-device or vendor-hosted; locality **not determined**) → recognition text only in the composer → user review/edit → explicit Send/Enter → existing single dispatch to `POST /api/agent/stream` → existing OpenRouter/routed-LLM processing → existing encrypted transcript and retention flow. Recognition callbacks never send.
 - **Consent:** fresh explicit opt-in for every recognition session; the first microphone click after each page load opens an acknowledged inline notice and starts no capture. No background listening, wake word, automatic restart, or auto-send.

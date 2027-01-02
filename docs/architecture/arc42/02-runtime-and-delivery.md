@@ -150,7 +150,7 @@ sequenceDiagram
 
 ### 1.4 Scenario: Accepted Browser Dictation & Review-Before-Send ([MADR-0047](../../adr/0047-browser-voice-dictation.md))
 
-- **Status:** accepted decision, not implemented; #563 remains blocked until #562 is merged and closed, then separately promoted with its implementation and evidence gates.
+- **Status:** implemented in #563 (PR #574); AC9 merge/closeout residuals are recorded on #563. Production-release residual acceptance is a separate gate, not an implementation-status marker.
 - **Trigger / preconditions:** secure context and an available browser `SpeechRecognition` implementation; fresh explicit opt-in for every session; acknowledged inline notice before the first capture after each page load.
 
 ```mermaid
