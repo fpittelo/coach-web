@@ -40,7 +40,15 @@ from coach_web.maintenance import (
     main,
     sweep_expired_conversations,
 )
+from coach_web.snapshot import (
+    BootState,
+    SnapshotCoordinator,
+    SnapshotUnavailable,
+    read_boot_state,
+    write_boot_state,
+)
 from tests.conftest import alembic_config  # noqa: I001
+from tests.test_snapshot import BlockingStore, FakeStore
 
 NOW = datetime(2026, 10, 25, 12, 0, tzinfo=UTC)
 """Injected clock for every boundary test (N3 — the caller owns the clock)."""
@@ -697,3 +705,305 @@ class TestStrictInitialStartup:
 
         assert app.state.retention_coordinator.running is False
         assert "OperationalError" in caplog.text
+
+
+class TestPeriodicRepublishDirtyRetry:
+    """Post-startup retention publication reuses coordinator dirty/debounce (#572)."""
+
+    SENSITIVE_MARKER = "PLAINTEXT-C2-SQL-path-key-ciphertext-SECRET-572"
+
+    @staticmethod
+    def _bucket_settings(db_path: Path, *, debounce: float = 30.0) -> Settings:
+        return Settings(
+            COACH_DB_PATH=str(db_path),
+            COACH_SNAPSHOT_BUCKET="coach-web-test-snapshots",
+            COACH_SNAPSHOT_OBJECT="snapshots/coach.db.fernet",
+            COACH_SNAPSHOT_DEBOUNCE_SECONDS=debounce,
+            TRUSTED_HOSTS=["testserver"],
+        )
+
+    async def test_committed_deletion_failure_then_zero_deletion_sweep_retries_via_debounce(
+        self,
+        migrated_db: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """AC1/AC2: periodic failure stays dirty; later zero-deletion sweep recovers."""
+        settings = self._bucket_settings(migrated_db, debounce=0.3)
+        write_boot_state(migrated_db, BootState(generation=0, publish_enabled=True))
+        store = FakeStore(generation=0)
+        coordinator = SnapshotCoordinator(settings, store=store)
+        retention = ConversationRetentionCoordinator(
+            settings, snapshot_coordinator=coordinator, interval_seconds=60.0
+        )
+        await coordinator.start()
+        await retention.start()
+        # Strict initial sweep on a clean database uploads nothing and stays clean.
+        assert store.calls == []
+        assert coordinator.dirty is False
+
+        thread_id = _seed_thread(migrated_db, last_active_days_ago=0)
+        _seed_message(
+            migrated_db,
+            thread_id=thread_id,
+            created_days_ago=91,
+            seq=1,
+        )
+        store.failure = SnapshotUnavailable(f"HTTP 503 {self.SENSITIVE_MARKER}")
+        with caplog.at_level(logging.DEBUG):
+            await retention._run_sweep()
+
+        assert _row_counts(migrated_db) == (1, 0)
+        assert store.calls == ["upload:0"]
+        assert store.uploads == []
+        assert coordinator.dirty is True
+        assert coordinator.publish_enabled is True
+        assert coordinator.generation == 0
+        assert read_boot_state(migrated_db) == BootState(generation=0, publish_enabled=True)
+
+        store.failure = None
+        with caplog.at_level(logging.DEBUG):
+            await retention._run_sweep()
+        # Zero-deletion sweep neither clears pending nor drives publication.
+        assert _row_counts(migrated_db) == (1, 0)
+        assert coordinator.dirty is True
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 3.0
+        while len(store.uploads) < 1 and loop.time() < deadline:
+            await asyncio.sleep(0.02)
+
+        assert len(store.uploads) == 1
+        assert store.uploads[0][1] == 0
+        assert coordinator.generation == 1
+        assert coordinator.dirty is False
+        assert read_boot_state(migrated_db) == BootState(generation=1, publish_enabled=True)
+        await retention.stop()
+        await coordinator.stop()
+        assert len(store.uploads) == 1
+        assert self.SENSITIVE_MARKER not in caplog.text
+        assert "purged" not in caplog.text.lower()
+
+    async def test_strict_initial_failure_never_registers_dirty_or_background_retry(
+        self,
+        migrated_db: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """AC2/AC4: background retry cannot rescue failed initial readiness."""
+        settings = self._bucket_settings(migrated_db, debounce=0.01)
+        write_boot_state(migrated_db, BootState(generation=0, publish_enabled=True))
+        thread_id = _seed_thread(migrated_db, last_active_days_ago=0)
+        _seed_message(migrated_db, thread_id=thread_id, created_days_ago=91, seq=1)
+        store = FakeStore(generation=0)
+        store.failure = SnapshotUnavailable(f"HTTP 503 {self.SENSITIVE_MARKER}")
+        coordinator = SnapshotCoordinator(settings, store=store)
+        retention = ConversationRetentionCoordinator(
+            settings, snapshot_coordinator=coordinator, interval_seconds=0.01
+        )
+        await coordinator.start()
+
+        with caplog.at_level(logging.DEBUG):
+            with pytest.raises(StartupDurabilityError):
+                await retention.start()
+
+        assert store.calls == ["upload:0"]
+        assert store.uploads == []
+        assert coordinator.dirty is False
+        assert coordinator._timer is None
+        assert coordinator.publish_enabled is True
+        assert coordinator.generation == 0
+        assert read_boot_state(migrated_db) == BootState(generation=0, publish_enabled=True)
+        assert retention.running is False
+
+        store.failure = None
+        await asyncio.sleep(0.05)
+        assert store.calls == ["upload:0"]
+        assert store.uploads == []
+        assert coordinator.dirty is False
+        assert self.SENSITIVE_MARKER not in caplog.text
+        assert "purged" not in caplog.text.lower()
+
+        await coordinator.stop()
+        assert store.uploads == []
+
+    async def test_concurrent_write_during_upload_stays_dirty_and_shutdown_flushes(
+        self, migrated_db: Path
+    ) -> None:
+        """AC2/AC4: a concurrent mutation stays dirty; shutdown flushes once."""
+        settings = self._bucket_settings(migrated_db, debounce=30.0)
+        write_boot_state(migrated_db, BootState(generation=0, publish_enabled=True))
+        store = BlockingStore(generation=0)
+        coordinator = SnapshotCoordinator(settings, store=store)
+        retention = ConversationRetentionCoordinator(
+            settings, snapshot_coordinator=coordinator, interval_seconds=60.0
+        )
+        await coordinator.start()
+        thread_id = _seed_thread(migrated_db, last_active_days_ago=0)
+        _seed_message(migrated_db, thread_id=thread_id, created_days_ago=91, seq=1)
+
+        sweep_task = asyncio.create_task(retention._run_sweep())
+        try:
+            await asyncio.wait_for(store.blocked.wait(), timeout=2.0)
+            coordinator.mark_dirty()
+            store.release.set()
+            await asyncio.wait_for(sweep_task, timeout=2.0)
+        finally:
+            if not sweep_task.done():
+                sweep_task.cancel()
+                try:
+                    await sweep_task
+                except asyncio.CancelledError:
+                    pass
+
+        assert len(store.uploads) == 1
+        assert store.uploads[0][1] == 0
+        assert coordinator.generation == 1
+        assert coordinator.dirty is True
+        assert read_boot_state(migrated_db) == BootState(generation=1, publish_enabled=True)
+
+        await coordinator.stop()
+        await retention.stop()
+        assert len(store.uploads) == 2
+        assert store.uploads[1][1] == 1
+        assert coordinator.generation == 2
+        assert coordinator.dirty is False
+
+    async def test_repeated_failure_repeats_existing_debounce_and_redacts(
+        self,
+        migrated_db: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """AC2/AC4: repeated failure keeps dirty and repeats debounce class-only."""
+        settings = self._bucket_settings(migrated_db, debounce=0.02)
+        write_boot_state(migrated_db, BootState(generation=2, publish_enabled=True))
+        thread_id = _seed_thread(migrated_db, last_active_days_ago=0)
+        _seed_message(migrated_db, thread_id=thread_id, created_days_ago=91, seq=1)
+        store = FakeStore(generation=2)
+        store.failure = SnapshotUnavailable(f"HTTP 503 {self.SENSITIVE_MARKER}")
+        coordinator = SnapshotCoordinator(settings, store=store)
+        retention = ConversationRetentionCoordinator(
+            settings, snapshot_coordinator=coordinator, interval_seconds=60.0
+        )
+        await coordinator.start()
+
+        with caplog.at_level(logging.DEBUG):
+            await retention._run_sweep()
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 1.5
+            while len(store.calls) < 4 and loop.time() < deadline:
+                await asyncio.sleep(0.01)
+
+            assert len(store.calls) >= 4
+            assert coordinator.dirty is True
+            assert coordinator.publish_enabled is True
+            assert coordinator.generation == 2
+            assert store.uploads == []
+            assert read_boot_state(migrated_db) == BootState(generation=2, publish_enabled=True)
+
+            store.failure = None
+            deadline = loop.time() + 1.5
+            while len(store.uploads) < 1 and loop.time() < deadline:
+                await asyncio.sleep(0.01)
+
+        assert len(store.uploads) == 1
+        assert store.uploads[0][1] == 2
+        assert coordinator.generation == 3
+        assert coordinator.dirty is False
+        assert read_boot_state(migrated_db) == BootState(generation=3, publish_enabled=True)
+        await retention.stop()
+        await coordinator.stop()
+        assert len(store.uploads) == 1
+        blob = caplog.text
+        assert "SnapshotUnavailable" in blob
+        assert "SnapshotError" in blob
+        assert self.SENSITIVE_MARKER not in blob
+        assert "purged" not in blob.lower()
+
+    async def test_shutdown_best_effort_flush_failure_is_class_only(
+        self,
+        migrated_db: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        """AC2/AC4: shutdown makes one best-effort flush attempt, then stops."""
+        settings = self._bucket_settings(migrated_db, debounce=30.0)
+        write_boot_state(migrated_db, BootState(generation=1, publish_enabled=True))
+        thread_id = _seed_thread(migrated_db, last_active_days_ago=0)
+        _seed_message(migrated_db, thread_id=thread_id, created_days_ago=91, seq=1)
+        store = FakeStore(generation=1)
+        store.failure = SnapshotUnavailable(f"HTTP 503 {self.SENSITIVE_MARKER}")
+        coordinator = SnapshotCoordinator(settings, store=store)
+        retention = ConversationRetentionCoordinator(
+            settings, snapshot_coordinator=coordinator, interval_seconds=60.0
+        )
+        await coordinator.start()
+
+        with caplog.at_level(logging.DEBUG):
+            await retention._run_sweep()
+            assert store.calls == ["upload:1"]
+            assert coordinator.dirty is True
+            await coordinator.stop()
+
+        assert store.calls == ["upload:1", "upload:1"]
+        assert store.uploads == []
+        assert coordinator.dirty is True
+        assert coordinator.publish_enabled is True
+        assert coordinator.generation == 1
+        assert read_boot_state(migrated_db) == BootState(generation=1, publish_enabled=True)
+        assert self.SENSITIVE_MARKER not in caplog.text
+        assert "SnapshotUnavailable" in caplog.text
+        await retention.stop()
+
+    async def test_412_on_periodic_publication_hard_disables_and_clears_pending(
+        self, migrated_db: Path
+    ) -> None:
+        """AC2/AC4: 412 hard-disables, clears pending state and never uploads again."""
+        settings = self._bucket_settings(migrated_db, debounce=0.01)
+        write_boot_state(migrated_db, BootState(generation=5, publish_enabled=True))
+        thread_id = _seed_thread(migrated_db, last_active_days_ago=0)
+        _seed_message(migrated_db, thread_id=thread_id, created_days_ago=91, seq=1)
+        store = FakeStore(generation=5)
+        store.conflict = True
+        coordinator = SnapshotCoordinator(settings, store=store)
+        retention = ConversationRetentionCoordinator(
+            settings, snapshot_coordinator=coordinator, interval_seconds=60.0
+        )
+        await coordinator.start()
+
+        await retention._run_sweep()
+
+        assert store.calls == ["upload:5"]
+        assert store.uploads == []
+        assert coordinator.publish_enabled is False
+        assert coordinator.dirty is False
+        assert coordinator.generation == 5
+        assert read_boot_state(migrated_db) == BootState(generation=5, publish_enabled=True)
+
+        await retention._run_sweep()
+        await coordinator.stop()
+        await retention.stop()
+        assert store.calls == ["upload:5"]
+        assert store.uploads == []
+
+    async def test_zero_deletion_sweep_neither_clears_pending_nor_marks_dirty(
+        self, migrated_db: Path
+    ) -> None:
+        """AC2/AC4: a zero-deletion sweep leaves pending publication untouched."""
+        settings = self._bucket_settings(migrated_db, debounce=30.0)
+        write_boot_state(migrated_db, BootState(generation=0, publish_enabled=True))
+        store = FakeStore(generation=0)
+        coordinator = SnapshotCoordinator(settings, store=store)
+        retention = ConversationRetentionCoordinator(
+            settings, snapshot_coordinator=coordinator, interval_seconds=60.0
+        )
+        await coordinator.start()
+        coordinator.mark_dirty()
+        dirty_seq = coordinator._dirty_seq
+
+        await retention._run_sweep()
+
+        assert _row_counts(migrated_db) == (0, 0)
+        assert coordinator.dirty is True
+        assert coordinator._dirty_seq == dirty_seq
+        assert store.calls == []
+        await coordinator.stop()
+        await retention.stop()
+        assert len(store.uploads) == 1

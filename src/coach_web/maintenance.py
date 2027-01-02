@@ -315,15 +315,21 @@ class ConversationRetentionCoordinator:
             await asyncio.sleep(self._interval_seconds)
             await self._run_sweep()
 
-    async def _sweep_once(self) -> PurgeCounts:
-        """Run one retention sweep (including any required republication)."""
+    async def _sweep_once(self, *, periodic: bool = False) -> PurgeCounts:
+        """Run one retention sweep (including any required republication).
+
+        Only the post-startup periodic path registers coordinator dirty state
+        before the immediate publication attempt (#572); the strict initial
+        path (#571) never schedules background retry.
+        """
+        publisher: Callable[[], Awaitable[object]] | None = None
+        if self._snapshot_coordinator is not None:
+            publisher = self._publish_periodic if periodic else self._publish_initial
         return await sweep_expired_conversations(
             self._settings.COACH_DB_PATH,
             settings=self._settings,
             store=self._store,
-            publish_snapshot=(
-                self._publish_via_coordinator if self._snapshot_coordinator else None
-            ),
+            publish_snapshot=publisher,
         )
 
     async def _run_initial_sweep(self) -> PurgeCounts:
@@ -348,18 +354,28 @@ class ConversationRetentionCoordinator:
     async def _run_sweep(self) -> None:
         """Periodic sweep: class-name-only failure, never fatal (#571 AC4)."""
         try:
-            counts = await self._sweep_once()
+            counts = await self._sweep_once(periodic=True)
         except Exception as exc:  # noqa: BLE001 - fail-safe boundary, never crash the app
             # #371: exception CLASS NAME only — never message, SQL or content.
             logger.warning("Conversation retention sweep failed (%s)", type(exc).__name__)
             return
         self._log_sweep_counts(counts)
 
-    async def _publish_via_coordinator(self) -> None:
+    async def _publish_initial(self) -> None:
+        """Publish a required initial sweep republish without dirty registration."""
+        await self._publish_via_coordinator(register_dirty=False)
+
+    async def _publish_periodic(self) -> None:
+        """Register pending publication before the periodic immediate attempt (#572)."""
+        await self._publish_via_coordinator(register_dirty=True)
+
+    async def _publish_via_coordinator(self, *, register_dirty: bool) -> None:
         coordinator = self._snapshot_coordinator
         if coordinator is None:
             await publish_snapshot_once(self._settings, store=self._store)
             return
+        if register_dirty:
+            coordinator.mark_dirty()
         if not await coordinator.publish_now():
             raise SnapshotError("snapshot publication failed")
 

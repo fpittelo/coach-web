@@ -886,6 +886,43 @@ class TestSnapshotCoordinator:
         assert await coordinator.publish_now() is False
         assert coordinator.publish_enabled is True
 
+    async def test_debounce_repeats_until_a_transient_failure_clears(
+        self, migrated_db: Path
+    ) -> None:
+        """The existing debounce loop repeats at its interval and succeeds later."""
+        write_boot_state(migrated_db, BootState(generation=0, publish_enabled=True))
+        store = FakeStore(generation=0)
+        store.failure = SnapshotUnavailable("HTTP 503")
+        coordinator = SnapshotCoordinator(
+            make_settings(migrated_db, COACH_SNAPSHOT_DEBOUNCE_SECONDS=0.01), store=store
+        )
+        await coordinator.start()
+        coordinator.mark_dirty()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 1.0
+        while len(store.calls) < 3 and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+
+        assert len(store.calls) >= 3
+        assert coordinator.dirty is True
+        assert coordinator.publish_enabled is True
+        assert coordinator.generation == 0
+        assert store.uploads == []
+        assert read_boot_state(migrated_db) == BootState(generation=0, publish_enabled=True)
+
+        store.failure = None
+        deadline = loop.time() + 1.0
+        while len(store.uploads) < 1 and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+
+        assert len(store.uploads) == 1
+        assert store.uploads[0][1] == 0
+        assert coordinator.generation == 1
+        assert coordinator.dirty is False
+        assert read_boot_state(migrated_db) == BootState(generation=1, publish_enabled=True)
+        await coordinator.stop()
+        assert len(store.uploads) == 1
+
     async def test_mark_dirty_debounces_then_publishes(self, migrated_db: Path) -> None:
         """A committed write schedules exactly one debounced upload."""
         write_boot_state(migrated_db, BootState(generation=0, publish_enabled=True))
