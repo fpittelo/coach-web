@@ -28,12 +28,15 @@ from coach_web.maintenance import (
     STARTUP_DURABILITY_ERROR_MESSAGE,
     ConversationRetentionCoordinator,
     StartupDurabilityError,
+    sweep_expired_conversations,
 )
 from coach_web.microcycle import PlanDraftRow
 from coach_web.snapshot import (
     BootState,
     SnapshotCoordinator,
     SnapshotUnavailable,
+    boot_restore,
+    encrypt_snapshot,
     read_boot_state,
     write_boot_state,
 )
@@ -327,6 +330,26 @@ class TestSynchronousPurge:
         assert response.json() == {"detail": PURGE_DURABLE_STORAGE_DETAIL}
         assert "purge" in PURGE_DURABLE_STORAGE_DETAIL
 
+    def test_purge_412_hard_disables_and_returns_static_503(self, migrated_db: Path) -> None:
+        """A stale 412 instance returns static 503, never clobbers or retries."""
+        seed_thread(migrated_db)
+        write_boot_state(migrated_db, BootState(generation=4, publish_enabled=True))
+        store = FakeStore(generation=5)
+        store.conflict = True
+        app, coordinator = build_app_with_store(migrated_db, store)
+
+        with TestClient(app) as client:
+            response = client.post("/api/conversation/purge", json={"confirm": True})
+
+        assert response.status_code == 503
+        assert response.json() == {"detail": PURGE_DURABLE_STORAGE_DETAIL}
+        assert store.calls == ["upload:4"]
+        assert store.uploads == []
+        assert coordinator.publish_enabled is False
+        assert coordinator.dirty is False
+        assert coordinator.generation == 4
+        assert read_boot_state(migrated_db) == BootState(generation=4, publish_enabled=True)
+
     def test_purge_returns_503_when_publication_is_disabled(self, migrated_db: Path) -> None:
         """A stale/disabled instance must never report a durable purge."""
         seed_thread(migrated_db)
@@ -385,6 +408,47 @@ class TestRetentionTaskRepublish:
         assert store.uploads[0][1] == 0
         assert coordinator.generation == 1
         assert read_boot_state(migrated_db) == BootState(generation=1, publish_enabled=True)
+
+    def test_restart_loses_pending_state_and_fresh_boot_resweeps_and_republishes(
+        self, migrated_db: Path
+    ) -> None:
+        """AC3/AC4: memory-only pending is lost; fresh boot-restore re-sweeps."""
+        seed_stale_thread(migrated_db)
+        ciphertext = encrypt_snapshot(str(migrated_db), KEY)
+        write_boot_state(migrated_db, BootState(generation=5, publish_enabled=True))
+        settings = make_settings(migrated_db, COACH_SNAPSHOT_DEBOUNCE_SECONDS=30.0)
+        store = FakeStore(generation=5, payload=ciphertext)
+        store.failure = SnapshotUnavailable("HTTP 503")
+
+        # Periodic deletion commits locally, then the publication fails.
+        with pytest.raises(SnapshotUnavailable):
+            asyncio.run(
+                sweep_expired_conversations(str(migrated_db), settings=settings, store=store)
+            )
+        with sqlite3.connect(migrated_db) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM conversation_threads").fetchone()[0] == 0
+        assert store.uploads == []
+
+        # Restart: no in-memory dirty/timer survives. Fresh boot-restore
+        # rehydrates the last durable generation (pre-purge rows still there).
+        store.failure = None
+        assert asyncio.run(boot_restore(settings, store=store)) == 0
+        assert read_boot_state(migrated_db) == BootState(generation=5, publish_enabled=True)
+        with sqlite3.connect(migrated_db) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM conversation_threads").fetchone()[0] == 1
+
+        # Fresh entrypoint + strict initial sweep deletes and republishes before ready.
+        app, coordinator = build_app_with_store(migrated_db, store)
+        with TestClient(app) as client:
+            assert client.get("/health").status_code == 200
+
+        with sqlite3.connect(migrated_db) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM conversation_threads").fetchone()[0] == 0
+        assert len(store.uploads) == 1
+        assert store.uploads[0][1] == 5
+        assert coordinator.generation == 6
+        assert coordinator.dirty is False
+        assert read_boot_state(migrated_db) == BootState(generation=6, publish_enabled=True)
 
 
 class TestMutationNotifications:
