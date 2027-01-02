@@ -220,3 +220,52 @@ Chosen option: **"Option 1 — Encrypted GCS-snapshot-backed local store (GCS re
 - **Failure behavior:** any boot restore failure (5xx/timeout/401/403/invalid key/`InvalidToken`/malformed/schema-invalid) for Key 2 fails closed (exit non-zero, publication disabled, no plaintext/weaker fallback), mirroring C2/C6; a cleared/tombstone record is synchronously republished on disconnect/invalid-grant before success is reported.
 - **Local lanes:** the OAuth credential record is a dedicated encrypted `0600` file in a `0700` directory, atomic-replace written, excluded from SQLite and the SQLite backup; it has no GCS generation tracking locally.
 - **COND-2 (C3 recording, @cyber-security review on PR #524 comment 7991531826):** accepted residual **R1 (runtime decryption oracle via `DATA_ENCRYPTION_KEY`) extends to the OAuth credential record `oauth/intervals-token.fernet`**; **key rotation therefore requires re-encryption + owner re-consent + remote revocation**.
+
+## Amendment 0002 (accepted 2027-01-02, #571): fail-closed initial retention/republish startup and fresh-boot recovery
+
+**Accepted via #571 (2027-01-02, PO acceptance comment 8304745315 — distinct from fixture/dispatch approval 8304337895); effective on acceptance.** This
+amendment tightens the initial startup contract only. C1–C4 and **C6 (anti-clobber restore,
+`ifGenerationMatch`, `412` hard-disable, no noncurrent fallback) stand unchanged**; periodic
+pending-republish behavior is out of scope here and remains owned by #572.
+
+- **Strict initial readiness (AC1):** the app lifespan awaits snapshot-coordinator startup, the
+  initial conversation-retention sweep, and every publication required by that attempt before the
+  first lifespan yield / `/health` readiness. A required republication exists only when the snapshot
+  bucket is configured **and** the attempt committed deletions `> 0`; zero deletions requires no
+  upload and preserves the clean-start invariant, and bucket-disabled local-lane behavior remains a
+  no-op. Any failure prevents readiness and creation of the periodic retention task.
+- **Sanitized initial failure (AC2):** any initial startup/sweep/republish failure aborts startup with
+  the dedicated fixed `StartupDurabilityError` and its pinned static message. The error exposes no
+  raw message, SQL, path, user data, key, ciphertext, `__cause__`, or `__context__` (it is raised
+  outside the originating `except` block — never `raise … from exc`, and `from None` alone is not
+  treated as proof of no context). Logs carry only the original exception class name and fixed
+  non-sensitive event metadata.
+- **Cleanup and no hidden retry (AC3):** the cleanup boundary begins before snapshot coordinator
+  startup and covers retention startup and the first yield. Cleanup independently attempts every
+  initialized resource — retention stop, snapshot stop, and engine dispose — even after individual or
+  simultaneous failures; cleanup logging is class-only and cleanup failures never replace the
+  primary startup/body error (with no primary error, every step is attempted before the first
+  cleanup error surfaces). An initial republication failure registers no dirty state and causes no
+  same-process debounce or cleanup upload.
+- **Periodic path unchanged (AC4):** after a successful startup, periodic sweep failures remain
+  class-name-only and nonfatal so the next interval runs. The vulnerable periodic no-republish
+  behavior is not permanently pinned by this amendment; #572 owns the periodic dirty/debounce
+  amendment.
+- **Intentional availability loss & fresh-boot recovery (AC6):** strict initial failure
+  intentionally aborts readiness (extending R4). Recovery is a **fresh entrypoint/revision boot**
+  after the underlying condition is resolved — `boot-restore` rehydrates the last durable generation,
+  then the strict initial sweep/republish runs again before readiness; it is never a same-database
+  second sweep inside the failed process.
+- **Amended C5/R4 wording (honest lifecycle):** C5's "immediate snapshot refresh" is sharpened to:
+  the retention sweep's **local SQLite deletion commits first**; only a successful
+  `ifGenerationMatch` upload **advances the durable generation** in the canonical live object, and
+  only then is the sweep durable. If that upload fails during initial startup, startup aborts (no
+  readiness) while the canonical live object may still hold the **previous generation (stale-live
+  ciphertext of purged content)** until a fresh boot completes a successful republish. Explicit
+  purge still returns `200` only after a synchronous durable overwrite and a static `503` otherwise
+  (unchanged). Historical purged ciphertext in noncurrent/soft-deleted generations remains bounded
+  by the ≤ 14-day lifecycle horizon — **never claim instant erasure**. R4's fail-closed boot
+  availability now covers initial retention/publication failure as well as corrupt/unreadable
+  restore; C6 anti-clobber is unchanged.
+- **Documentation sync:** `arc42/02` §1.2, `arc42/03` §1/§3, `docs/security.md`,
+  `docs/admin_guide.md`.

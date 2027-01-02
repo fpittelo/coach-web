@@ -6,7 +6,7 @@ import html
 import logging
 import os
 import time
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
 from importlib.metadata import PackageNotFoundError, version
@@ -130,7 +130,10 @@ from coach_web.errors import (
     settings_reason_from_errors,
     settings_reason_payload,
 )
-from coach_web.maintenance import ConversationRetentionCoordinator
+from coach_web.maintenance import (
+    ConversationRetentionCoordinator,
+    StartupDurabilityError,
+)
 from coach_web.mcp_hub import MCPClientHub, MCPHubError
 from coach_web.microcycle import (
     DayWriteResult,
@@ -683,14 +686,26 @@ class ProbeExemptTrustedHostMiddleware(TrustedHostMiddleware):
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Manage application startup and shutdown.
 
-    The durable snapshot coordinator (MADR-0032, #417) starts before traffic:
+    Startup is fail-closed for the durability chain (#571 AC1/AC2): the
+    durable snapshot coordinator (MADR-0032, #417) starts before traffic —
     with ``COACH_SNAPSHOT_BUCKET`` configured and no valid boot state it
     refuses readiness (the entrypoint's ``boot-restore`` is the primary gate;
-    this is the in-process enforcement). The daily conversation retention
-    task (#548) starts alongside it and sweeps once at startup, then every
-    24 h. On shutdown both tasks are cancelled/stopped BEFORE the engine is
-    disposed — the coordinator flushes any still-pending write (Cloud Run
-    delivers SIGTERM here; MADR-0032 R3, #449).
+    this is the in-process enforcement). The initial conversation retention
+    sweep (#548) and every publication it requires must complete before the
+    first yield, so readiness never precedes the initial durability attempt.
+    Any initial startup/sweep/republish failure aborts with the fixed
+    sanitized :class:`StartupDurabilityError` (no raw data, no cause/context)
+    and creates no periodic retention task.
+
+    The cleanup boundary begins before snapshot startup and covers retention
+    startup and the first yield. Cleanup independently attempts every
+    initialized resource — retention stop, snapshot stop and engine dispose —
+    even after individual/multiple failures; cleanup failures are logged
+    class-only and never replace the primary startup/body error. With no
+    primary error, every step runs before the first cleanup error surfaces.
+    On shutdown both tasks are stopped BEFORE the engine is disposed — the
+    coordinator flushes any still-pending write (Cloud Run delivers SIGTERM
+    here; MADR-0032 R3, #449).
     """
     settings: Settings = app.state.settings
     app.state.started_at = time.monotonic()
@@ -702,25 +717,58 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings.APP_PORT,
     )
     coordinator: SnapshotCoordinator | None = getattr(app.state, "snapshot_coordinator", None)
-    if coordinator is None:
-        coordinator = SnapshotCoordinator(settings)
-        app.state.snapshot_coordinator = coordinator
-    await coordinator.start()
     retention: ConversationRetentionCoordinator | None = getattr(
         app.state, "retention_coordinator", None
     )
-    if retention is None:
-        retention = ConversationRetentionCoordinator(settings, snapshot_coordinator=coordinator)
-        app.state.retention_coordinator = retention
-    await retention.start()
+    primary_error: BaseException | None = None
+    first_cleanup_error: BaseException | None = None
     try:
+        if coordinator is None:
+            coordinator = SnapshotCoordinator(settings)
+            app.state.snapshot_coordinator = coordinator
+        if retention is None:
+            retention = ConversationRetentionCoordinator(settings, snapshot_coordinator=coordinator)
+            app.state.retention_coordinator = retention
+        startup_failure_name: str | None = None
+        try:
+            await coordinator.start()
+        except Exception as exc:  # noqa: BLE001 - startup boundary, class-only log
+            startup_failure_name = type(exc).__name__
+            logger.error("event=startup_failed stage=snapshot error=%s", startup_failure_name)
+        if startup_failure_name is None:
+            try:
+                await retention.start()
+            except StartupDurabilityError:
+                # The retention coordinator already logged the original class name.
+                startup_failure_name = "retention_already_logged"
+            except Exception as exc:  # noqa: BLE001 - startup boundary, class-only log
+                startup_failure_name = type(exc).__name__
+                logger.error("event=startup_failed stage=retention error=%s", startup_failure_name)
+        if startup_failure_name is not None:
+            # Raised OUTSIDE any except block: __cause__/__context__ stay None.
+            raise StartupDurabilityError()
         yield
+    except BaseException as exc:  # noqa: BLE001 - primary error captured for cleanup
+        primary_error = exc
     finally:
         logger.info("Stopping %s", SERVICE_NAME)
-        await retention.stop()
-        await coordinator.stop()
-        # Release the persistence engine's connection pool (MADR-008, #166).
-        await app.state.db_engine.dispose()
+        cleanup_steps: list[tuple[str, Callable[[], Awaitable[object]]]] = []
+        if retention is not None:
+            cleanup_steps.append(("retention", retention.stop))
+        if coordinator is not None:
+            cleanup_steps.append(("snapshot", coordinator.stop))
+        cleanup_steps.append(("engine", app.state.db_engine.dispose))
+        for stage, cleanup in cleanup_steps:
+            try:
+                await cleanup()
+            except BaseException as exc:  # noqa: BLE001 - every step must be attempted
+                logger.error("event=cleanup_failed stage=%s error=%s", stage, type(exc).__name__)
+                if first_cleanup_error is None:
+                    first_cleanup_error = exc
+    if primary_error is not None:
+        raise primary_error
+    if first_cleanup_error is not None:
+        raise first_cleanup_error
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:

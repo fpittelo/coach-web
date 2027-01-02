@@ -1502,7 +1502,9 @@ class TestAgentStreamEndpoint:
 class TestStreamUrlPrivacyContract:
     """AC4 (#79): message and history content never appear in a URL."""
 
-    def test_message_and_history_never_reach_the_url(self, settings: Settings) -> None:
+    def test_message_and_history_never_reach_the_url(
+        self, settings: Settings, migrated_db: Path
+    ) -> None:
         """The stream request is a body-only POST: empty query string, bare path."""
         canary_message = "CANARY-MESSAGE-CONTENT"
         canary_history = "CANARY-HISTORY-CONTENT"

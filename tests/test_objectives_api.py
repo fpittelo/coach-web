@@ -315,7 +315,17 @@ class TestSystemPromptDigestInjection:
         """
         monkeypatch.setenv("COACH_DB_PATH", "/proc/definitely-not-writable/coach.db")
 
-        with _probe_client() as client:
+        class _NoOpRetentionCoordinator:
+            async def start(self) -> None:
+                return None
+
+            async def stop(self) -> None:
+                return None
+
+        app = create_app()
+        app.state.agent_factory = MagicMock(side_effect=lambda _settings: _SystemPromptProbeAgent())
+        app.state.retention_coordinator = _NoOpRetentionCoordinator()
+        with TestClient(app) as client:
             streamed = _streamed_text(client)
 
         assert streamed == apply_temporal_anchor(DEFAULT_SYSTEM_PROMPT, date.today())
@@ -388,7 +398,17 @@ class TestTemporalAnchorInjection:
         """AC2: the profile=None degradation branch still carries the anchor."""
         monkeypatch.setenv("COACH_DB_PATH", "/proc/definitely-not-writable/coach.db")
 
-        with _probe_client() as client:
+        class _NoOpRetentionCoordinator:
+            async def start(self) -> None:
+                return None
+
+            async def stop(self) -> None:
+                return None
+
+        app = create_app()
+        app.state.agent_factory = MagicMock(side_effect=lambda _settings: _SystemPromptProbeAgent())
+        app.state.retention_coordinator = _NoOpRetentionCoordinator()
+        with TestClient(app) as client:
             streamed = _streamed_text(client)
 
         assert streamed == apply_temporal_anchor(DEFAULT_SYSTEM_PROMPT, date.today())

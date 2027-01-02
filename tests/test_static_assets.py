@@ -217,6 +217,7 @@ its source-level pins live in tests/test_conversation_ui.py.
 """
 
 import re
+from pathlib import Path
 
 from fastapi.testclient import TestClient
 
@@ -339,7 +340,7 @@ def _template_block(html: str, marker: str) -> str:
 class TestStaticAssetServing:
     """Every frontend asset is served from the FastAPI origin."""
 
-    def test_index_is_served_at_root(self) -> None:
+    def test_index_is_served_at_root(self, migrated_db: Path) -> None:
         """GET / serves the single-page interface."""
         with TestClient(create_app()) as client:
             response = client.get("/")
@@ -347,7 +348,7 @@ class TestStaticAssetServing:
         assert response.status_code == 200
         assert "text/html" in response.headers["content-type"]
 
-    def test_stylesheet_is_served(self) -> None:
+    def test_stylesheet_is_served(self, migrated_db: Path) -> None:
         """GET /static/styles.css serves the Swiss minimalist stylesheet."""
         with TestClient(create_app()) as client:
             response = client.get("/static/styles.css")
@@ -355,7 +356,7 @@ class TestStaticAssetServing:
         assert response.status_code == 200
         assert "text/css" in response.headers["content-type"]
 
-    def test_application_script_is_served(self) -> None:
+    def test_application_script_is_served(self, migrated_db: Path) -> None:
         """GET /static/app.js serves the Alpine component."""
         with TestClient(create_app()) as client:
             response = client.get("/static/app.js")
@@ -363,7 +364,7 @@ class TestStaticAssetServing:
         assert response.status_code == 200
         assert "javascript" in response.headers["content-type"]
 
-    def test_vendored_alpine_is_served(self) -> None:
+    def test_vendored_alpine_is_served(self, migrated_db: Path) -> None:
         """GET /static/vendor/alpine.min.js serves the local Alpine build."""
         with TestClient(create_app()) as client:
             response = client.get("/static/vendor/alpine.min.js")
@@ -371,7 +372,7 @@ class TestStaticAssetServing:
         assert response.status_code == 200
         assert len(response.content) > 1000
 
-    def test_vendored_inter_fonts_are_served(self) -> None:
+    def test_vendored_inter_fonts_are_served(self, migrated_db: Path) -> None:
         """The self-hosted Inter WOFF2 weights are served locally."""
         with TestClient(create_app()) as client:
             for weight in ("400", "600", "700"):
@@ -379,7 +380,7 @@ class TestStaticAssetServing:
                 assert response.status_code == 200, weight
                 assert response.content[:4] == b"wOF2", weight
 
-    def test_vendored_markdown_libraries_are_served(self) -> None:
+    def test_vendored_markdown_libraries_are_served(self, migrated_db: Path) -> None:
         """GET /static/vendor/{marked,DOMPurify}.min.js serve the local builds."""
         with TestClient(create_app()) as client:
             for name in ("marked.min.js", "DOMPurify.min.js"):
