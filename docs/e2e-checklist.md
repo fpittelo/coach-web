@@ -86,8 +86,8 @@ URL only, with synthetic strings only; never run it against prod.
 
 **Evidence status:** AC9 merge/closeout-review evidence is complete with the
 explicit PO residual decision and security concurrence linked below. This is
-**not production release/deploy approval**; #571/#572 remain independent
-blockers. No browser support matrix is claimed. Every browser claimed as
+**not production release/deploy approval**; the remaining #579 production
+gates are separate. No browser support matrix is claimed. Every browser claimed as
 supported in future requires its own completed row and current official vendor
 terms. Use only synthetic, non-sensitive dictation and redacted evidence;
 record **not determined** when vendor routing or the recognition provider is
@@ -115,7 +115,7 @@ and [security concurrence][ac9-security] bind implementation head
 represented as real-browser passes, and residual rows are not marked simply
 Pass. The documentation-only checklist head's SHA carry-forward is recorded
 separately in the PR #574 conversation. Production release/deploy remains
-blocked by #571/#572.
+subject to the separate #579 production gates.
 
 [ac9-attestation]: https://github.com/fpittelo/coach-web/pull/574#issuecomment-8286310060
 [ac9-po-residual]: https://github.com/fpittelo/coach-web/pull/574#issuecomment-8286348190
