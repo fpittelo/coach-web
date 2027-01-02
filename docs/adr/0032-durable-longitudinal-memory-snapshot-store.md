@@ -223,7 +223,7 @@ Chosen option: **"Option 1 — Encrypted GCS-snapshot-backed local store (GCS re
 
 ## Amendment 0002 (accepted 2027-01-02, #571): fail-closed initial retention/republish startup and fresh-boot recovery
 
-**Accepted via #571 (2027-01-02, PO approval comment 8304337895); effective on acceptance.** This
+**Accepted via #571 (2027-01-02, PO acceptance comment 8304745315 — distinct from fixture/dispatch approval 8304337895); effective on acceptance.** This
 amendment tightens the initial startup contract only. C1–C4 and **C6 (anti-clobber restore,
 `ifGenerationMatch`, `412` hard-disable, no noncurrent fallback) stand unchanged**; periodic
 pending-republish behavior is out of scope here and remains owned by #572.
